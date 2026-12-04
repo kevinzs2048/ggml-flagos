@@ -210,6 +210,19 @@ enum flagos_core_status rt_buffer_alloc(void * p, void *, size_t size, void ** o
     hexagon_device * d = dev_of(p);
     auto *           b = new hexagon_buffer();
     b->size            = size;
+    // Experiment (FLAGOS_HEXAGON_HOST_LLAMA_BUFFERS=1): with FlagMega running the parts the DSP reads only the
+    // provider's own buffers, so llama.cpp's could be plain memory, zero-filled like a fresh dmabuf.
+    static const bool host_llama = env_on("FLAGOS_HEXAGON_HOST_LLAMA_BUFFERS");
+    if (host_llama && !d->programs.empty()) {
+        if (posix_memalign(&b->base, 4096, size) != 0) {
+            delete b;
+            return FLAGOS_CORE_STATUS_ALLOC_FAILED;
+        }
+        std::memset(b->base, 0, size);
+        d->allocated += size;
+        *out = b;
+        return FLAGOS_CORE_STATUS_SUCCESS;
+    }
     if (d->dsp) {
         int    fd   = -1;
         void * addr = nullptr;
