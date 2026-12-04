@@ -41,6 +41,7 @@ constexpr uint64_t HEXAGON_UUID_HI          = 0x51435339303735ull;    // "QCS907
 constexpr uint64_t HEXAGON_MEMORY_DOMAIN_ID = 0x4c50444452ull;        // one LPDDR pool
 constexpr size_t   HEXAGON_ALIGNMENT        = 128;                    // HVX vector
 constexpr int      HEXAGON_MAX_DEVICES      = 4;
+constexpr unsigned HEXAGON_STACK_BYTES      = 0x4000000;  // FlagMega DEFAULT_STACK_BYTES (64 MiB DSP stack)
 constexpr ggml_guid k_backend_guid = { 0x9a, 0x51, 0x3c, 0x07, 0x6e, 0x41, 0x4b, 0x0f,
                                        0x83, 0x2d, 0x5e, 0x61, 0x9b, 0x70, 0x75, 0x01 };
 
@@ -161,7 +162,10 @@ enum flagos_core_status rt_buffer_alloc(void * p, void *, size_t size, void ** o
         b->fd   = fd;
         b->base = addr;
     } else {
-        b->base = ggml_aligned_malloc(size);
+        // page-aligned like a dmabuf mapping (the buffer type promises HEXAGON_ALIGNMENT for every tensor)
+        if (posix_memalign(&b->base, 4096, size) != 0) {
+            b->base = nullptr;
+        }
         if (b->base == nullptr) {
             delete b;
             return FLAGOS_CORE_STATUS_ALLOC_FAILED;
@@ -185,7 +189,7 @@ void rt_buffer_free(void * p, void * buf) {
     if (b->fd >= 0) {
         g_fmh.free(d->index, b->base);
     } else {
-        ggml_aligned_free(b->base, b->size);
+        std::free(b->base);
     }
     d->allocated -= b->size;
     delete b;
@@ -234,12 +238,24 @@ enum flagos_core_status rt_stream_synchronize(void *, void *) {
     return FLAGOS_CORE_STATUS_SUCCESS;
 }
 
+// Stage A executor: the CPU backend, created on first use (it is a separate module under GGML_BACKEND_DL and is
+// not registered yet when the core scores and probes this provider).
+ggml_backend_t cpu_backend() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        g_cpu = cpu_dev != nullptr ? ggml_backend_dev_init(cpu_dev, nullptr) : nullptr;
+        if (g_cpu == nullptr) {
+            GGML_LOG_ERROR("FlagOS Hexagon: no CPU backend to execute stage-A plans\n");
+        }
+    });
+    return g_cpu;
+}
+
 // Stage A claims every op the CPU backend runs, so the scheduler hands each device its whole layer range.
 bool rt_supports_op(void *, const ggml_tensor * op) {
-    if (g_cpu == nullptr) {
-        return false;
-    }
-    return ggml_backend_supports_op(g_cpu, op);
+    ggml_backend_t cpu = cpu_backend();
+    return cpu != nullptr && ggml_backend_supports_op(cpu, op);
 }
 
 void * rt_plan_create(void *) {
@@ -290,8 +306,12 @@ enum flagos_core_status rt_replay(void *, void *, void * plan_opaque, size_t fir
     if (first != 0 || count == 0 || plan->graph == nullptr) {
         return FLAGOS_CORE_STATUS_SUCCESS;
     }
-    return ggml_backend_graph_compute(g_cpu, plan->graph) == GGML_STATUS_SUCCESS ? FLAGOS_CORE_STATUS_SUCCESS
-                                                                                 : FLAGOS_CORE_STATUS_FAILED;
+    ggml_backend_t cpu = cpu_backend();
+    if (cpu == nullptr) {
+        return FLAGOS_CORE_STATUS_FAILED;
+    }
+    return ggml_backend_graph_compute(cpu, plan->graph) == GGML_STATUS_SUCCESS ? FLAGOS_CORE_STATUS_SUCCESS
+                                                                               : FLAGOS_CORE_STATUS_FAILED;
 }
 
 bool hexagon_probe_impl(ggml_backend_reg_t owner_reg) {
@@ -304,17 +324,6 @@ bool hexagon_probe_impl(ggml_backend_reg_t owner_reg) {
         return false;
     }
     g_trace = env_on("FLAGOS_HEXAGON_TRACE");
-
-    // Stage A executor: the CPU backend (a separate module under GGML_BACKEND_DL).
-    ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
-    if (cpu_dev == nullptr) {
-        GGML_LOG_WARN("FlagOS Hexagon: no CPU backend to execute stage-A plans\n");
-        return false;
-    }
-    g_cpu = ggml_backend_dev_init(cpu_dev, nullptr);
-    if (g_cpu == nullptr) {
-        return false;
-    }
 
     const char * n_env = std::getenv("FLAGOS_HEXAGON_DEVICES");
     int          count = n_env != nullptr ? std::atoi(n_env) : 3;
@@ -340,7 +349,7 @@ bool hexagon_probe_impl(ggml_backend_reg_t owner_reg) {
         if (dsp) {
             d.library  = libs[i];
             int loader = 0;
-            const int rc = g_fmh.open(i, d.library.c_str(), 0, &loader);
+            const int rc = g_fmh.open(i, d.library.c_str(), HEXAGON_STACK_BYTES, &loader);
             if (rc != 0) {
                 char text[256] = {};
                 g_fmh.loader_error(i, text, sizeof(text));
@@ -452,8 +461,9 @@ int hexagon_get_device() {
     return g_count > 0 ? 0 : -1;
 }
 
+// Scored before any backend is loaded: no probe here (opening cDSP sessions belongs to the registry's probe).
 int hexagon_score() {
-    return hexagon_probe_impl(nullptr) ? 1 : 0;
+    return env_on("FLAGOS_HEXAGON_DISABLE") ? 0 : 1;
 }
 
 }  // namespace
