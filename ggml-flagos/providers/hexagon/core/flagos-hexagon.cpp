@@ -297,19 +297,46 @@ const rdata_slot * slot_of(const hexagon_device * d, const ggml_tensor * t) {
     return it != d->slots.end() && it->second.nbytes == ggml_nbytes(t) ? &it->second : nullptr;
 }
 
-// Layout 1: a weight held in the part's rdata; 0: plain bytes at the tensor's own address.
-uint32_t rt_tensor_layout(void * p, const ggml_tensor * t) {
-    return slot_of(dev_of(p), t) != nullptr ? 1u : 0u;
+// llama.cpp's KV and recurrent-state tensors of a part whose graphs run as FlagMega programs: FlagMega keeps its
+// own KV and GDN states, so these are never read (P2b-lite: one copy of the sequence state, FlagMega's).
+bool is_sequence_state(const hexagon_device * d, const ggml_tensor * t) {
+    if (d->programs.empty() || t == nullptr) {
+        return false;
+    }
+    static const char * const prefixes[] = { "cache_k_l", "cache_v_l", "cache_r_l", "cache_s_l" };
+    for (const char * prefix : prefixes) {
+        if (std::strncmp(t->name, prefix, std::strlen(prefix)) == 0) {
+            return true;
+        }
+    }
+    return false;
 }
 
-// A relocated weight keeps only a placeholder in llama.cpp's buffer: its bytes exist once, in the rdata.
-size_t rt_tensor_alloc_size(void * p, const ggml_tensor * t) {
-    return slot_of(dev_of(p), t) != nullptr ? HEXAGON_ALIGNMENT : ggml_nbytes(t);
+// Layout 1: a weight held in the part's rdata; 2: a sequence state FlagMega holds itself; 0: plain bytes at the
+// tensor's own address.
+uint32_t rt_tensor_layout(void * p, const ggml_tensor * t) {
+    const hexagon_device * d = dev_of(p);
+    return slot_of(d, t) != nullptr ? 1u : is_sequence_state(d, t) ? 2u : 0u;
 }
+
+// A relocated weight or a FlagMega-held state keeps only a placeholder in llama.cpp's buffer.
+size_t rt_tensor_alloc_size(void * p, const ggml_tensor * t) {
+    const hexagon_device * d = dev_of(p);
+    return slot_of(d, t) != nullptr || is_sequence_state(d, t) ? HEXAGON_ALIGNMENT : ggml_nbytes(t);
+}
+
+// Scratch that absorbs llama.cpp's writes to a FlagMega-held state (clears, the warmup) and serves its reads (zeros).
+std::vector<char> g_state_sink;
 
 char * tensor_bytes(hexagon_device * d, const ggml_tensor * storage, size_t soff, size_t sz, rdata_slot ** slot_out) {
     rdata_slot * s = const_cast<rdata_slot *>(slot_of(d, storage));
     *slot_out      = s;
+    if (s == nullptr && is_sequence_state(d, storage)) {
+        if (g_state_sink.size() < sz) {
+            g_state_sink.assign(sz, 0);
+        }
+        return g_state_sink.data();
+    }
     if (s != nullptr) {
         if (soff + sz > s->nbytes) {
             return nullptr;
