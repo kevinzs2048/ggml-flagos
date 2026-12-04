@@ -124,6 +124,7 @@ struct hexagon_device {
     std::map<std::string, hexagon_buffer> states;
     std::vector<char>          state_init;  // the decode artifact's abi_init.bin
     int64_t                    length = 0;  // tokens the part's state holds
+    bool                       warmed = false;
     flagos_core_device_context core_dev;
 };
 
@@ -721,6 +722,22 @@ enum flagos_core_status fm_replay(hexagon_device & d, const hexagon_plan & plan)
         std::memcpy(static_cast<char *>(o->data) + (o->ne[1] - 1) * o->nb[1], g_logits.data(), bytes);
         return FLAGOS_CORE_STATUS_SUCCESS;
     }
+    // Warm every program once (as FlagMega's own backend does) before the first real launch: a program's first
+    // launch also lays out its weights and is several times slower. Not at load: llama.cpp writes the weights after
+    // the provider is probed, and a launch over the still-empty rdata would lay out zeros.
+    if (!d.warmed) {
+        d.warmed = true;
+        if (d.dsp && !env_on("FLAGOS_HEXAGON_NO_WARMUP")) {
+            for (const fm_program & prog : d.programs) {
+                const fm_arg & in = prog.args[prog.input];
+                std::memset(in.buf.base, 0, in.nbytes);
+                if (fm_launch(d, prog, 1u) != FLAGOS_CORE_STATUS_SUCCESS) {  // skip-head
+                    return FLAGOS_CORE_STATUS_FAILED;
+                }
+                fm_reset(d);
+            }
+        }
+    }
     const int64_t n   = plan.n_tokens;
     const int32_t pos = static_cast<const int32_t *>(plan.pos->data)[0];
     if (pos == 0 && d.length != 0) {
@@ -732,6 +749,9 @@ enum flagos_core_status fm_replay(hexagon_device & d, const hexagon_plan & plan)
         return FLAGOS_CORE_STATUS_FAILED;
     }
     const bool   ids    = plan.input->type == GGML_TYPE_I32;
+    // llama.cpp asks for logits only for its output rows: a ubatch without any (a prompt's earlier ubatches) makes the
+    // last part's graph end in zero rows; its FlagMega program then skips the LM head (skip-head launch flag).
+    const bool   want_logits = plan.output->ne[1] > 0;
     const size_t row_in = ids ? sizeof(int32_t) : size_t(plan.input->nb[1]);
     for (int64_t done = 0; done < n;) {
         const int64_t      rest = n - done;
@@ -755,16 +775,17 @@ enum flagos_core_status fm_replay(hexagon_device & d, const hexagon_plan & plan)
                         row_in);
         }
         const bool     last  = done + take == n;
+        const bool     head  = last && want_logits;
         unsigned       flags = take < prog->rows ? unsigned(take) << 4 : 0u;
-        if (!last) {
-            flags |= 1u;  // skip-head: a later chunk produces the logits
+        if (!head) {
+            flags |= 1u;  // skip-head: no logits wanted from this chunk
         }
         const enum flagos_core_status st = fm_launch(d, *prog, flags);
         if (st != FLAGOS_CORE_STATUS_SUCCESS) {
             return st;
         }
         if (out.name == "logits") {
-            if (last) {  // the logits of the chunk's last valid row: llama.cpp's last output row
+            if (head) {  // the logits of the chunk's last valid row: llama.cpp's last output row
                 g_logits.assign(static_cast<const char *>(out.buf.base), static_cast<const char *>(out.buf.base) + out.nbytes);
                 if (std::strcmp(plan.output->name, "result_output") == 0) {  // the head on this device too
                     const size_t  vocab_bytes = size_t(plan.output->ne[0]) * sizeof(float);
