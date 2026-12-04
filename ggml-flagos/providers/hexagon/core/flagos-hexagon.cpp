@@ -12,6 +12,12 @@
 //   FLAGOS_HEXAGON_LIBS=a,b,c       one FlagMega program library per device; unset: host memory only (no DSP)
 //   FLAGMEGA_HEXAGON_HOST_LIBRARY   path of libflagmega_hexagon_host.so (default: the loader's search path)
 //   FLAGOS_HEXAGON_TRACE=1          print each plan (node count, ops, n_tokens)
+//   FLAGOS_HEXAGON_PARTS=a,b,c      P2a: one FlagMega artifact directory per device (decode-sN); its weights are
+//                                   placed in that part's rdata layout (assets/reloc.txt from fm_relocmap.py)
+//   FLAGOS_HEXAGON_VERIFY_RDATA=1   P2a: compare the filled rdata with the artifact's rdata.bin at the first plan
+//   FLAGOS_HEXAGON_NO_EXEC=1        P2a: plan but do not execute (weights are placeholders for the CPU)
+//   FLAGOS_HEXAGON_EXEC=1           stage B: run each part's graph as its FlagMega program (needs PARTS + LIBS)
+//   FLAGOS_HEXAGON_PREFILL_SIZES    stage B: prefill chunk programs in library order (default 320,256,64,32,8,2)
 
 #include "flagos-hexagon.h"
 
@@ -24,6 +30,7 @@
 
 #include <dlfcn.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -53,6 +60,9 @@ struct fmh_api {
     int (*alloc)(int, size_t, int *, void **)               = nullptr;
     int (*free)(int, void *)                                = nullptr;
     int (*close)(int)                                       = nullptr;
+    int (*set_host_access)(int, void *, int)                = nullptr;
+    int (*launch_program)(int, unsigned, int, const int *, const unsigned long long *, int *, unsigned long long *,
+                          double *)                         = nullptr;
 };
 
 struct hexagon_buffer {
@@ -61,9 +71,41 @@ struct hexagon_buffer {
     int    fd    = -1;  // -1: host memory
 };
 
+struct hexagon_device;
+
 struct hexagon_plan {
-    ggml_cgraph * graph   = nullptr;
-    int           n_nodes = 0;
+    ggml_cgraph *    graph   = nullptr;
+    int              n_nodes = 0;
+    hexagon_device * device  = nullptr;
+    // stage B: the llama.cpp tensors a FlagMega launch reads and writes
+    bool          fm     = false;
+    bool          lm_tail = false;  // the tied LM head's graph (result_output on token_embd's device): cached logits
+    ggml_tensor * input  = nullptr;  // token ids (I32 [n]) of the first part, else the hidden rows (F32 [hidden, n])
+    ggml_tensor * output = nullptr;  // the part's last node: hidden rows, or the logits of the output rows
+    ggml_tensor * pos    = nullptr;  // inp_pos (I32 [n])
+    int64_t       n_tokens = 0;
+};
+
+// One launch argument of a FlagMega program (assets/abi.txt from fm_abi.py).
+struct fm_arg {
+    std::string    name, kind;
+    size_t         nbytes   = 0;
+    long           init_off = -1;
+    hexagon_buffer buf;  // own buffer (input, result, param, pools); states and rdata point at shared ones
+};
+
+struct fm_program {
+    unsigned            id   = 0;  // program index in the part's multi-program library
+    int                 rows = 1;  // tokens per call
+    std::vector<fm_arg> args;
+    int                 input = -1, result = -1;  // argument indices
+};
+
+// A weight of the device's FlagMega part: where its GGUF bytes sit in the part's rdata image.
+struct rdata_slot {
+    size_t offset = 0;
+    size_t nbytes = 0;
+    size_t filled = 0;  // bytes written by llama.cpp's loader
 };
 
 struct hexagon_device {
@@ -71,6 +113,17 @@ struct hexagon_device {
     bool                       dsp     = false;  // buffers are dmabufs of a cDSP session
     std::string                library;
     size_t                     allocated = 0;
+    // P2a: the FlagMega part this device runs (FLAGOS_HEXAGON_PARTS). Its weights live once, in FlagMega's rdata
+    // layout, in rdata (a dmabuf of the session); llama.cpp's weight tensors get only a placeholder address.
+    std::string                part;
+    std::map<std::string, rdata_slot> slots;  // GGUF tensor name -> rdata slot
+    hexagon_buffer             rdata;
+    // stage B: the part's FlagMega programs (decode = program 0, then the prefill chunk programs) and its states,
+    // shared by all of them (one sequence)
+    std::vector<fm_program>    programs;
+    std::map<std::string, hexagon_buffer> states;
+    std::vector<char>          state_init;  // the decode artifact's abi_init.bin
+    int64_t                    length = 0;  // tokens the part's state holds
     flagos_core_device_context core_dev;
 };
 
@@ -81,6 +134,9 @@ fmh_api        g_fmh;
 hexagon_device g_devices[HEXAGON_MAX_DEVICES];
 ggml_backend_t g_cpu     = nullptr;  // stage A executor
 bool           g_trace   = false;
+bool           g_verify  = false;
+// The last part's logits (its FlagMega program computes the LM head) for the tied LM head's separate graph.
+std::vector<char> g_logits;
 
 bool env_on(const char * name) {
     const char * v = std::getenv(name);
@@ -126,7 +182,9 @@ bool fmh_load() {
     }
     return bind_sym(g_fmh.handle, "fmh_open", g_fmh.open) && bind_sym(g_fmh.handle, "fmh_loader_error", g_fmh.loader_error) &&
            bind_sym(g_fmh.handle, "fmh_alloc", g_fmh.alloc) && bind_sym(g_fmh.handle, "fmh_free", g_fmh.free) &&
-           bind_sym(g_fmh.handle, "fmh_close", g_fmh.close);
+           bind_sym(g_fmh.handle, "fmh_close", g_fmh.close) &&
+           bind_sym(g_fmh.handle, "fmh_set_host_access", g_fmh.set_host_access) &&
+           bind_sym(g_fmh.handle, "fmh_launch_program", g_fmh.launch_program);
 }
 
 hexagon_device * dev_of(void * p) {
@@ -227,6 +285,480 @@ enum flagos_core_status rt_mem_copy_d2d(void *, void * dst, size_t doff, void * 
     return FLAGOS_CORE_STATUS_SUCCESS;
 }
 
+//
+// P2a: weights in the FlagMega part's rdata layout (ggml-flagos custom-layout path)
+//
+
+const rdata_slot * slot_of(const hexagon_device * d, const ggml_tensor * t) {
+    if (d->slots.empty() || t == nullptr) {
+        return nullptr;
+    }
+    auto it = d->slots.find(t->name);
+    return it != d->slots.end() && it->second.nbytes == ggml_nbytes(t) ? &it->second : nullptr;
+}
+
+// Layout 1: a weight held in the part's rdata; 0: plain bytes at the tensor's own address.
+uint32_t rt_tensor_layout(void * p, const ggml_tensor * t) {
+    return slot_of(dev_of(p), t) != nullptr ? 1u : 0u;
+}
+
+// A relocated weight keeps only a placeholder in llama.cpp's buffer: its bytes exist once, in the rdata.
+size_t rt_tensor_alloc_size(void * p, const ggml_tensor * t) {
+    return slot_of(dev_of(p), t) != nullptr ? HEXAGON_ALIGNMENT : ggml_nbytes(t);
+}
+
+char * tensor_bytes(hexagon_device * d, const ggml_tensor * storage, size_t soff, size_t sz, rdata_slot ** slot_out) {
+    rdata_slot * s = const_cast<rdata_slot *>(slot_of(d, storage));
+    *slot_out      = s;
+    if (s != nullptr) {
+        if (soff + sz > s->nbytes) {
+            return nullptr;
+        }
+        return static_cast<char *>(d->rdata.base) + s->offset + soff;
+    }
+    return static_cast<char *>(storage->data) + soff;
+}
+
+enum flagos_core_status rt_tensor_set(void * p, ggml_tensor * storage, const void * data, size_t soff, size_t sz) {
+    rdata_slot * s   = nullptr;
+    char *       dst = tensor_bytes(dev_of(p), storage, soff, sz, &s);
+    if (dst == nullptr) {
+        return FLAGOS_CORE_STATUS_INVALID_ARGUMENT;
+    }
+    std::memcpy(dst, data, sz);
+    if (s != nullptr) {
+        s->filled += sz;
+    }
+    // A weight two parts read (the tied token_embd: the embedding of part 0, the LM head of the last part) is one
+    // ggml tensor on one device: fill the other parts' slots of the same name too (each session maps its own rdata).
+    for (int i = 0; i < g_count; ++i) {
+        hexagon_device & o = g_devices[i];
+        if (&o == dev_of(p)) {
+            continue;
+        }
+        auto it = o.slots.find(storage->name);
+        if (it != o.slots.end() && it->second.nbytes == ggml_nbytes(storage) && soff + sz <= it->second.nbytes) {
+            std::memcpy(static_cast<char *>(o.rdata.base) + it->second.offset + soff, data, sz);
+            it->second.filled += sz;
+        }
+    }
+    return FLAGOS_CORE_STATUS_SUCCESS;
+}
+
+enum flagos_core_status rt_tensor_get(void * p, const ggml_tensor * storage, void * data, size_t soff, size_t sz) {
+    rdata_slot * s   = nullptr;
+    char *       src = tensor_bytes(dev_of(p), storage, soff, sz, &s);
+    if (src == nullptr) {
+        return FLAGOS_CORE_STATUS_INVALID_ARGUMENT;
+    }
+    std::memcpy(data, src, sz);
+    return FLAGOS_CORE_STATUS_SUCCESS;
+}
+
+enum flagos_core_status rt_tensor_fill(void * p, ggml_tensor * storage, uint8_t val, size_t soff, size_t sz) {
+    rdata_slot * s   = nullptr;
+    char *       dst = tensor_bytes(dev_of(p), storage, soff, sz, &s);
+    if (dst == nullptr) {
+        return FLAGOS_CORE_STATUS_INVALID_ARGUMENT;
+    }
+    std::memset(dst, val, sz);
+    return FLAGOS_CORE_STATUS_SUCCESS;
+}
+
+// The part's rdata: one buffer of the session, its GGUF slots filled by llama.cpp's loader through rt_tensor_set,
+// its derived constants (computed by the FlagMega compiler, a few KB) copied from the artifact's rdata.bin.
+bool load_part(hexagon_device & d) {
+    const std::string reloc_path = d.part + "/assets/reloc.txt", image_path = d.part + "/assets/rdata.bin";
+    FILE * reloc = std::fopen(reloc_path.c_str(), "r");
+    if (reloc == nullptr) {
+        GGML_LOG_WARN("FlagOS Hexagon:%d: no %s (run fm_relocmap.py)\n", d.index, reloc_path.c_str());
+        return false;
+    }
+    struct derived_entry { size_t offset, nbytes; };
+    std::vector<derived_entry> derived;
+    size_t total = 0;
+    unsigned long long off = 0, n = 0;
+    char name[512];
+    while (std::fscanf(reloc, "%llu %llu %511s", &off, &n, name) == 3) {
+        if (std::strcmp(name, "-") == 0) {
+            derived.push_back({ size_t(off), size_t(n) });
+        } else {
+            d.slots[name] = { size_t(off), size_t(n), 0 };
+        }
+        total = std::max(total, size_t(off + n));
+    }
+    std::fclose(reloc);
+    total        = (total + 4095) & ~size_t(4095);  // FlagMega pads its rdata pool past the last entry
+    d.rdata.size = total;
+    if (d.dsp) {
+        if (g_fmh.alloc(d.index, total, &d.rdata.fd, &d.rdata.base) != 0) {
+            GGML_LOG_WARN("FlagOS Hexagon:%d: rdata dmabuf of %zu bytes failed\n", d.index, total);
+            return false;
+        }
+    } else if (posix_memalign(&d.rdata.base, 4096, total) != 0) {
+        return false;
+    }
+    d.allocated += total;
+    FILE * image = std::fopen(image_path.c_str(), "rb");
+    size_t derived_bytes = 0;
+    for (const derived_entry & e : derived) {
+        if (image == nullptr || std::fseek(image, long(e.offset), SEEK_SET) != 0 ||
+            std::fread(static_cast<char *>(d.rdata.base) + e.offset, 1, e.nbytes, image) != e.nbytes) {
+            GGML_LOG_WARN("FlagOS Hexagon:%d: derived constants unreadable from %s\n", d.index, image_path.c_str());
+            if (image != nullptr) {
+                std::fclose(image);
+            }
+            return false;
+        }
+        derived_bytes += e.nbytes;
+    }
+    if (image != nullptr) {
+        std::fclose(image);
+    }
+    GGML_LOG_INFO("FlagOS Hexagon:%d: part %s: rdata %zu MiB (%s), %zu GGUF slots, %zu derived bytes\n", d.index,
+                  d.part.c_str(), total >> 20, d.dsp ? "dmabuf" : "host", d.slots.size(), derived_bytes);
+    return true;
+}
+
+// P2a check: every slot filled exactly once and the whole rdata equal to the FlagMega artifact's image.
+void verify_part(hexagon_device & d) {
+    size_t unfilled = 0, mismatched = 0;
+    for (const auto & kv : d.slots) {
+        if (kv.second.filled != kv.second.nbytes) {
+            if (unfilled++ < 4) {
+                GGML_LOG_WARN("FlagOS Hexagon:%d: slot %s filled %zu of %zu bytes\n", d.index, kv.first.c_str(),
+                              kv.second.filled, kv.second.nbytes);
+            }
+        }
+    }
+    FILE * image = std::fopen((d.part + "/assets/rdata.bin").c_str(), "rb");
+    std::vector<char> chunk(size_t(16) << 20);
+    size_t done = 0;
+    while (image != nullptr && done < d.rdata.size) {
+        const size_t n = std::fread(chunk.data(), 1, std::min(chunk.size(), d.rdata.size - done), image);
+        if (n == 0) {
+            break;
+        }
+        if (std::memcmp(chunk.data(), static_cast<char *>(d.rdata.base) + done, n) != 0) {
+            mismatched++;
+        }
+        done += n;
+    }
+    if (image != nullptr) {
+        std::fclose(image);
+    }
+    GGML_LOG_INFO("FlagOS Hexagon:%d: rdata check: %zu of %zu slots unfilled, %zu of %zu MiB compared, %zu "
+                  "16-MiB chunks differ from rdata.bin\n", d.index, unfilled, d.slots.size(), done >> 20,
+                  d.rdata.size >> 20, mismatched);
+}
+
+//
+// Stage B: llama.cpp's graph of a part runs as that part's FlagMega program
+//
+
+bool alloc_buffer(hexagon_device & d, size_t bytes, hexagon_buffer & out) {
+    out.size = bytes;
+    if (d.dsp) {
+        if (g_fmh.alloc(d.index, bytes, &out.fd, &out.base) != 0) {
+            return false;
+        }
+    } else if (posix_memalign(&out.base, 4096, bytes) != 0) {
+        return false;
+    }
+    std::memset(out.base, 0, bytes);
+    d.allocated += bytes;
+    return true;
+}
+
+bool read_file(const std::string & path, std::vector<char> & out) {
+    FILE * f = std::fopen(path.c_str(), "rb");
+    if (f == nullptr) {
+        return false;
+    }
+    std::fseek(f, 0, SEEK_END);
+    out.resize(size_t(std::ftell(f)));
+    std::fseek(f, 0, SEEK_SET);
+    const bool ok = out.empty() || std::fread(out.data(), 1, out.size(), f) == out.size();
+    std::fclose(f);
+    return ok;
+}
+
+bool load_program(hexagon_device & d, const std::string & dir, unsigned id, int rows) {
+    FILE * abi = std::fopen((dir + "/assets/abi.txt").c_str(), "r");
+    if (abi == nullptr) {
+        GGML_LOG_WARN("FlagOS Hexagon:%d: no %s/assets/abi.txt (run fm_abi.py)\n", d.index, dir.c_str());
+        return false;
+    }
+    std::vector<char> init;
+    read_file(dir + "/assets/abi_init.bin", init);
+    fm_program prog;
+    prog.id   = id;
+    prog.rows = rows;
+    char name[128], kind[64];
+    unsigned long long nbytes = 0;
+    long init_off = -1;
+    while (std::fscanf(abi, "%127s %63s %llu %ld", name, kind, &nbytes, &init_off) == 4) {
+        fm_arg a;
+        a.name     = name;
+        a.kind     = kind;
+        a.nbytes   = size_t(nbytes);
+        a.init_off = init_off;
+        if (a.kind == "state") {
+            auto it = d.states.find(a.name);
+            if (it == d.states.end()) {  // the decode program (loaded first) owns the states
+                hexagon_buffer b;
+                if (!alloc_buffer(d, a.nbytes, b)) {
+                    GGML_LOG_WARN("FlagOS Hexagon:%d: state %s (%zu bytes) allocation failed\n", d.index, name, a.nbytes);
+                    std::fclose(abi);
+                    return false;
+                }
+                it = d.states.emplace(a.name, b).first;
+            } else if (it->second.size != a.nbytes) {
+                GGML_LOG_WARN("FlagOS Hexagon:%d: state %s differs between programs\n", d.index, name);
+                std::fclose(abi);
+                return false;
+            }
+            a.buf = it->second;
+        } else if (a.kind == "pool.rdata") {
+            if (a.nbytes > d.rdata.size) {
+                GGML_LOG_WARN("FlagOS Hexagon:%d: %s needs rdata %zu > %zu\n", d.index, dir.c_str(), a.nbytes, d.rdata.size);
+                std::fclose(abi);
+                return false;
+            }
+            a.buf = d.rdata;
+        } else {
+            if (!alloc_buffer(d, a.nbytes ? a.nbytes : 128, a.buf)) {
+                GGML_LOG_WARN("FlagOS Hexagon:%d: %s %s (%zu bytes) allocation failed\n", d.index, dir.c_str(), name,
+                              a.nbytes);
+                std::fclose(abi);
+                return false;
+            }
+            if (a.init_off >= 0 && size_t(a.init_off) + a.nbytes <= init.size()) {
+                std::memcpy(a.buf.base, init.data() + a.init_off, a.nbytes);
+            }
+            if (a.kind == "input" && prog.input < 0) {
+                prog.input = int(prog.args.size());
+            } else if (a.kind == "result" && prog.result < 0) {
+                prog.result = int(prog.args.size());
+            }
+        }
+        prog.args.push_back(a);
+    }
+    std::fclose(abi);
+    if (id == 0) {
+        read_file(dir + "/assets/abi_init.bin", d.state_init);
+    }
+    if (prog.input < 0 || prog.result < 0) {
+        GGML_LOG_WARN("FlagOS Hexagon:%d: %s has no input or result argument\n", d.index, dir.c_str());
+        return false;
+    }
+    d.programs.push_back(std::move(prog));
+    return true;
+}
+
+// The states back to their initial bytes (an empty sequence).
+void fm_reset(hexagon_device & d) {
+    const fm_program & decode = d.programs.front();
+    for (const fm_arg & a : decode.args) {
+        if (a.kind != "state") {
+            continue;
+        }
+        if (d.dsp) {
+            g_fmh.set_host_access(d.index, a.buf.base, 1);
+        }
+        if (a.init_off >= 0 && size_t(a.init_off) + a.nbytes <= d.state_init.size()) {
+            std::memcpy(a.buf.base, d.state_init.data() + a.init_off, a.nbytes);
+        } else {
+            std::memset(a.buf.base, 0, a.nbytes);
+        }
+        if (d.dsp) {
+            g_fmh.set_host_access(d.index, a.buf.base, 0);  // device-only between launches
+        }
+    }
+    d.length = 0;
+}
+
+// Programs of part dir <base>/decode-s<i>: <base>/prefill<N>-s<i> for N in FLAGOS_HEXAGON_PREFILL_SIZES (the
+// library's build order: program 1 + k).
+bool load_programs(hexagon_device & d) {
+    const size_t cut = d.part.rfind("/decode-s");
+    if (cut == std::string::npos) {
+        GGML_LOG_WARN("FlagOS Hexagon:%d: part %s is not a decode-s<i> artifact\n", d.index, d.part.c_str());
+        return false;
+    }
+    const std::string base = d.part.substr(0, cut), suffix = d.part.substr(cut + std::strlen("/decode"));
+    if (!load_program(d, d.part, 0, 1)) {
+        return false;
+    }
+    const char * sizes_env = std::getenv("FLAGOS_HEXAGON_PREFILL_SIZES");
+    unsigned     id        = 1;
+    for (const std::string & size : split_list(sizes_env != nullptr ? sizes_env : "320,256,64,32,8,2")) {
+        if (!load_program(d, base + "/prefill" + size + suffix, id++, std::atoi(size.c_str()))) {
+            return false;
+        }
+    }
+    fm_reset(d);
+    GGML_LOG_INFO("FlagOS Hexagon:%d: %zu FlagMega programs, %zu states, device total %zu MiB\n", d.index,
+                  d.programs.size(), d.states.size(), d.allocated >> 20);
+    return true;
+}
+
+ggml_tensor * find_leaf(ggml_cgraph * g, const char * name) {
+    for (int i = 0; i < ggml_graph_n_nodes(g); ++i) {
+        ggml_tensor * t = ggml_graph_node(g, i);
+        for (int j = 0; j < GGML_MAX_SRC && t->src[j] != nullptr; ++j) {
+            if (std::strcmp(t->src[j]->name, name) == 0) {
+                return t->src[j];
+            }
+        }
+    }
+    return nullptr;
+}
+
+// The graph's boundary tensors: what crosses from the previous part (or the token ids) and what leaves.
+bool fm_bind(hexagon_device & d, hexagon_plan & plan) {
+    ggml_cgraph *       g  = plan.graph;
+    const int           n  = ggml_graph_n_nodes(g);
+    if (n == 0) {
+        return false;
+    }
+    ggml_tensor * first = ggml_graph_node(g, 0);
+    plan.output         = ggml_graph_node(g, n - 1);
+    plan.pos            = find_leaf(g, "inp_pos");
+    // Qwen3.5 ties its LM head to token_embd: when that tensor sits on this device, llama.cpp schedules the head
+    // here as a graph of its own; the last part's FlagMega program already computed these logits.
+    if (n == 1 && first->op == GGML_OP_MUL_MAT && std::strcmp(first->name, "result_output") == 0) {
+        plan.lm_tail = true;
+        return true;
+    }
+    if (first->op == GGML_OP_GET_ROWS && first->src[1] != nullptr && first->src[1]->type == GGML_TYPE_I32) {
+        plan.input    = first->src[1];
+        plan.n_tokens = plan.input->ne[0];
+    } else if (first->op == GGML_OP_RMS_NORM && first->src[0] != nullptr && first->src[0]->type == GGML_TYPE_F32) {
+        plan.input    = first->src[0];
+        plan.n_tokens = plan.input->ne[1];
+    } else {
+        GGML_LOG_WARN("FlagOS Hexagon:%d: graph starts with %s %s: not a part boundary\n", d.index,
+                      ggml_op_name(first->op), first->name);
+        return false;
+    }
+    if (plan.pos == nullptr || plan.output->type != GGML_TYPE_F32) {
+        GGML_LOG_WARN("FlagOS Hexagon:%d: graph has no inp_pos or a non-F32 output\n", d.index);
+        return false;
+    }
+    return true;
+}
+
+const fm_program * pick_program(const hexagon_device & d, int64_t n) {
+    if (n == 1) {
+        return &d.programs.front();
+    }
+    const fm_program * best = nullptr;
+    for (size_t i = 1; i < d.programs.size(); ++i) {
+        const fm_program & p = d.programs[i];
+        if (p.rows >= n && (best == nullptr || p.rows < best->rows)) {
+            best = &p;
+        }
+    }
+    return best;
+}
+
+enum flagos_core_status fm_launch(hexagon_device & d, const fm_program & prog, unsigned flags) {
+    std::vector<int>                fds;
+    std::vector<unsigned long long> offsets;
+    for (const fm_arg & a : prog.args) {
+        fds.push_back(a.buf.fd);
+        offsets.push_back(0);
+    }
+    int                entry = 0;
+    unsigned long long dsp_us = 0;
+    double             host_us = 0;
+    const int rc = g_fmh.launch_program(d.index, prog.id | (flags << 16), int(fds.size()), fds.data(), offsets.data(),
+                                        &entry, &dsp_us, &host_us);
+    if (rc != 0 || entry != 0) {
+        GGML_LOG_ERROR("FlagOS Hexagon:%d: program %u launch failed (rc %d, entry %d)\n", d.index, prog.id, rc, entry);
+        return FLAGOS_CORE_STATUS_FAILED;
+    }
+    if (g_trace) {
+        GGML_LOG_INFO("FlagOS Hexagon:%d: program %u (%d rows) %.2f ms DSP, %.2f ms host\n", d.index, prog.id,
+                      prog.rows, dsp_us / 1000.0, host_us / 1000.0);
+    }
+    return FLAGOS_CORE_STATUS_SUCCESS;
+}
+
+enum flagos_core_status fm_replay(hexagon_device & d, const hexagon_plan & plan) {
+    if (plan.lm_tail) {  // logits of the last output row; earlier rows are not produced by the FlagMega head
+        ggml_tensor * o     = plan.output;
+        const size_t  bytes = std::min(g_logits.size(), size_t(o->ne[0]) * sizeof(float));
+        std::memset(o->data, 0, ggml_nbytes(o));
+        std::memcpy(static_cast<char *>(o->data) + (o->ne[1] - 1) * o->nb[1], g_logits.data(), bytes);
+        return FLAGOS_CORE_STATUS_SUCCESS;
+    }
+    const int64_t n   = plan.n_tokens;
+    const int32_t pos = static_cast<const int32_t *>(plan.pos->data)[0];
+    if (pos == 0 && d.length != 0) {
+        fm_reset(d);  // a new sequence (llama.cpp cleared its memory)
+    }
+    if (pos != d.length) {
+        GGML_LOG_ERROR("FlagOS Hexagon:%d: position %d but the part's state holds %lld tokens (no rewind yet)\n",
+                       d.index, pos, (long long) d.length);
+        return FLAGOS_CORE_STATUS_FAILED;
+    }
+    const bool   ids    = plan.input->type == GGML_TYPE_I32;
+    const size_t row_in = ids ? sizeof(int32_t) : size_t(plan.input->nb[1]);
+    for (int64_t done = 0; done < n;) {
+        const int64_t      rest = n - done;
+        const fm_program * prog = pick_program(d, rest);
+        int64_t            take = rest;
+        if (prog == nullptr) {  // longer than the largest chunk: run the largest, then the rest
+            prog = &d.programs[1];
+            for (size_t i = 1; i < d.programs.size(); ++i) {
+                if (d.programs[i].rows > prog->rows) {
+                    prog = &d.programs[i];
+                }
+            }
+            take = prog->rows;
+        }
+        const fm_arg & in  = prog->args[prog->input];
+        const fm_arg & out = prog->args[prog->result];
+        // input rows; a padded chunk repeats its last row (padded rows change no state: valid-rows flag)
+        const char * src = static_cast<const char *>(plan.input->data) + done * row_in;
+        for (int64_t r = 0; r < prog->rows; ++r) {
+            std::memcpy(static_cast<char *>(in.buf.base) + r * row_in, src + std::min<int64_t>(r, take - 1) * row_in,
+                        row_in);
+        }
+        const bool     last  = done + take == n;
+        unsigned       flags = take < prog->rows ? unsigned(take) << 4 : 0u;
+        if (!last) {
+            flags |= 1u;  // skip-head: a later chunk produces the logits
+        }
+        const enum flagos_core_status st = fm_launch(d, *prog, flags);
+        if (st != FLAGOS_CORE_STATUS_SUCCESS) {
+            return st;
+        }
+        if (out.name == "logits") {
+            if (last) {  // the logits of the chunk's last valid row: llama.cpp's last output row
+                g_logits.assign(static_cast<const char *>(out.buf.base), static_cast<const char *>(out.buf.base) + out.nbytes);
+                if (std::strcmp(plan.output->name, "result_output") == 0) {  // the head on this device too
+                    const size_t  vocab_bytes = size_t(plan.output->ne[0]) * sizeof(float);
+                    char *        dst         = static_cast<char *>(plan.output->data);
+                    const int64_t n_out       = plan.output->ne[1];
+                    std::memcpy(dst + (n_out - 1) * plan.output->nb[1], out.buf.base, std::min(vocab_bytes, out.nbytes));
+                }
+            }
+        } else {  // hidden rows [take][hidden] -> llama.cpp's output [hidden, n] at column done
+            const size_t row_out = size_t(plan.output->nb[1]);
+            for (int64_t r = 0; r < take; ++r) {
+                std::memcpy(static_cast<char *>(plan.output->data) + (done + r) * row_out,
+                            static_cast<const char *>(out.buf.base) + r * row_out, row_out);
+            }
+        }
+        done += take;
+        d.length += take;
+    }
+    return FLAGOS_CORE_STATUS_SUCCESS;
+}
+
 enum flagos_core_status rt_stream_create(void *, void *, void ** out) {
     *out = reinterpret_cast<void *>(uintptr_t(1));
     return FLAGOS_CORE_STATUS_SUCCESS;
@@ -274,6 +806,7 @@ bool rt_plan_build(void * p, void * plan_opaque, ggml_cgraph * g, bool, flagos_c
     hexagon_device * d    = dev_of(p);
     auto *           plan = static_cast<hexagon_plan *>(plan_opaque);
     const int        n    = ggml_graph_n_nodes(g);
+    *plan                 = {};  // a rebuild replaces the whole plan (one device alternates graph kinds)
     if (g_trace) {
         std::map<std::string, int> ops;
         int64_t                    n_tokens = 0;
@@ -292,8 +825,20 @@ bool rt_plan_build(void * p, void * plan_opaque, ggml_cgraph * g, bool, flagos_c
                       (long long) n_tokens, n > 0 ? ggml_graph_node(g, 0)->name : "-",
                       n > 0 ? ggml_graph_node(g, n - 1)->name : "-", summary.c_str());
     }
+    if (g_verify && !d->slots.empty()) {
+        static bool verified[HEXAGON_MAX_DEVICES] = {};
+        if (!verified[d->index]) {
+            verified[d->index] = true;
+            verify_part(*d);
+        }
+    }
     plan->graph   = g;
     plan->n_nodes = n;
+    plan->device  = d;
+    plan->fm      = !d->programs.empty() && fm_bind(*d, *plan);
+    if (!d->programs.empty() && !plan->fm) {
+        return false;  // fail-closed: a graph this part's FlagMega programs do not cover
+    }
     out->n_steps        = 1;
     out->workspace_size = 0;
     out->has_names      = false;
@@ -305,6 +850,14 @@ enum flagos_core_status rt_replay(void *, void *, void * plan_opaque, size_t fir
     auto * plan = static_cast<hexagon_plan *>(plan_opaque);
     if (first != 0 || count == 0 || plan->graph == nullptr) {
         return FLAGOS_CORE_STATUS_SUCCESS;
+    }
+    // P2a with relocated weights: llama.cpp's tensors hold placeholders, so the CPU must not run the graph.
+    static const bool no_exec = env_on("FLAGOS_HEXAGON_NO_EXEC");
+    if (no_exec) {
+        return FLAGOS_CORE_STATUS_SUCCESS;
+    }
+    if (plan->fm) {
+        return fm_replay(*plan->device, *plan);
     }
     ggml_backend_t cpu = cpu_backend();
     if (cpu == nullptr) {
@@ -330,7 +883,13 @@ bool hexagon_probe_impl(ggml_backend_reg_t owner_reg) {
     if (count < 1 || count > HEXAGON_MAX_DEVICES) {
         count = 3;
     }
-    const std::vector<std::string> libs = split_list(std::getenv("FLAGOS_HEXAGON_LIBS"));
+    g_verify = env_on("FLAGOS_HEXAGON_VERIFY_RDATA");
+    const std::vector<std::string> libs  = split_list(std::getenv("FLAGOS_HEXAGON_LIBS"));
+    const std::vector<std::string> parts = split_list(std::getenv("FLAGOS_HEXAGON_PARTS"));
+    if (!parts.empty() && (int) parts.size() != count) {
+        GGML_LOG_WARN("FlagOS Hexagon: FLAGOS_HEXAGON_PARTS lists %zu parts for %d devices\n", parts.size(), count);
+        return false;
+    }
     const bool                     dsp  = !libs.empty();
     if (dsp) {
         if ((int) libs.size() != count) {
@@ -338,6 +897,7 @@ bool hexagon_probe_impl(ggml_backend_reg_t owner_reg) {
             return false;
         }
         if (!fmh_load()) {
+            GGML_LOG_WARN("FlagOS Hexagon: the FlagMega host library lacks a required symbol\n");
             return false;
         }
     }
@@ -358,6 +918,15 @@ bool hexagon_probe_impl(ggml_backend_reg_t owner_reg) {
                 for (int j = 0; j < i; ++j) {
                     g_fmh.close(j);
                 }
+                return false;
+            }
+        }
+        if (!parts.empty()) {
+            d.part = parts[i];
+            if (!load_part(d)) {
+                return false;
+            }
+            if (env_on("FLAGOS_HEXAGON_EXEC") && !load_programs(d)) {
                 return false;
             }
         }
@@ -394,6 +963,13 @@ bool hexagon_probe_impl(ggml_backend_reg_t owner_reg) {
         rt.mem_read                  = rt_mem_read;
         rt.mem_fill                  = rt_mem_fill;
         rt.mem_copy_d2d              = rt_mem_copy_d2d;
+        if (!d.slots.empty()) {
+            rt.tensor_set        = rt_tensor_set;
+            rt.tensor_get        = rt_tensor_get;
+            rt.tensor_fill       = rt_tensor_fill;
+            rt.tensor_layout     = rt_tensor_layout;
+            rt.tensor_alloc_size = rt_tensor_alloc_size;
+        }
         rt.stream_create             = rt_stream_create;
         rt.stream_destroy            = rt_stream_destroy;
         rt.stream_synchronize        = rt_stream_synchronize;
@@ -403,6 +979,9 @@ bool hexagon_probe_impl(ggml_backend_reg_t owner_reg) {
         rt.plan_reset                = rt_plan_reset;
         rt.plan_build                = rt_plan_build;
         rt.replay                    = rt_replay;
+        if (g_trace) {
+            GGML_LOG_INFO("FlagOS Hexagon:%d: core device init\n", i);
+        }
         if (!flagos_core_device_init(&cd, owner_reg)) {
             GGML_LOG_WARN("FlagOS Hexagon:%d: core device init failed\n", i);
             return false;
