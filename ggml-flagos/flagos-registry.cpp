@@ -17,6 +17,9 @@ const flagos_provider_v1 * flagos_spacemit_provider();
 #ifdef GGML_FLAGOS_HAVE_ILUVATAR
 const flagos_provider_v1 * flagos_iluvatar_provider();
 #endif
+#ifdef GGML_FLAGOS_HAVE_HEXAGON
+const flagos_provider_v1 * flagos_hexagon_provider();
+#endif
 
 struct flagos_registered_device {
     const flagos_provider_v1 * provider;
@@ -73,6 +76,9 @@ static std::vector<const flagos_provider_v1 *> flagos_compiled_providers() {
 #endif
 #ifdef GGML_FLAGOS_HAVE_ILUVATAR
     providers.push_back(flagos_iluvatar_provider());
+#endif
+#ifdef GGML_FLAGOS_HAVE_HEXAGON
+    providers.push_back(flagos_hexagon_provider());
 #endif
     return providers;
 }
