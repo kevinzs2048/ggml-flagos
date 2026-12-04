@@ -218,7 +218,10 @@ enum flagos_core_status rt_buffer_alloc(void * p, void *, size_t size, void ** o
             delete b;
             return FLAGOS_CORE_STATUS_ALLOC_FAILED;
         }
-        std::memset(b->base, 0, size);
+        static const char * canary = std::getenv("FLAGOS_HEXAGON_CANARY");  // debug: fill byte instead of zero
+        if (canary == nullptr || std::strcmp(canary, "none") != 0) {  // "none": leave the memory as allocated
+            std::memset(b->base, canary != nullptr ? std::atoi(canary) : 0, size);
+        }
         d->allocated += size;
         *out = b;
         return FLAGOS_CORE_STATUS_SUCCESS;
@@ -826,6 +829,20 @@ enum flagos_core_status fm_replay(hexagon_device & d, const hexagon_plan & plan)
         return FLAGOS_CORE_STATUS_FAILED;
     }
     const bool   ids    = plan.input->type == GGML_TYPE_I32;
+    static const char * canary_env = std::getenv("FLAGOS_HEXAGON_CANARY");
+    if (canary_env != nullptr && std::strcmp(canary_env, "none") != 0) {  // debug: does the provider read memory llama.cpp never wrote?
+        const uint8_t c   = uint8_t(std::atoi(canary_env));
+        const uint8_t pat[4] = { c, c, c, c };
+        const size_t  in_bytes = size_t(n) * (ids ? sizeof(int32_t) : size_t(plan.input->nb[1]));
+        size_t hits = 0;
+        for (size_t o = 0; o + 4 <= in_bytes; o += 4) {
+            hits += std::memcmp(static_cast<const char *>(plan.input->data) + o, pat, 4) == 0;
+        }
+        if (hits || std::memcmp(plan.pos->data, pat, 4) == 0) {
+            GGML_LOG_WARN("FlagOS Hexagon:%d: canary in %s (%zu words of %zu) or inp_pos (pos %d), n %lld\n", d.index,
+                          plan.input->name, hits, in_bytes / 4, pos, (long long) n);
+        }
+    }
     // llama.cpp asks for logits only for its output rows: a ubatch without any (a prompt's earlier ubatches) makes the
     // last part's graph end in zero rows; its FlagMega program then skips the LM head (skip-head launch flag).
     const bool   want_logits = plan.output->ne[1] > 0;
@@ -872,6 +889,30 @@ enum flagos_core_status fm_replay(hexagon_device & d, const hexagon_plan & plan)
         }
         done += take;
         d.length += take;
+    }
+    // Debug (FLAGOS_HEXAGON_DUMP_STATE=<prefix>): the part's states after the first multi-token call, for comparing
+    // their layout with llama.cpp's cache_r/cache_s/cache_k/cache_v.
+    static const char * dump = std::getenv("FLAGOS_HEXAGON_DUMP_STATE");
+    if (dump != nullptr && n > 2) {  // not llama.cpp's 2-token warmup
+        static bool dumped[HEXAGON_MAX_DEVICES] = {};
+        if (!dumped[d.index]) {
+            dumped[d.index] = true;
+            for (const auto & kv : d.states) {
+                if (d.dsp) {
+                    g_fmh.set_host_access(d.index, kv.second.base, 1);
+                }
+                const std::string path = std::string(dump) + ".dev" + std::to_string(d.index) + "." + kv.first + ".bin";
+                if (FILE * f = std::fopen(path.c_str(), "wb")) {
+                    std::fwrite(kv.second.base, 1, kv.second.size, f);
+                    std::fclose(f);
+                }
+                if (d.dsp) {
+                    g_fmh.set_host_access(d.index, kv.second.base, 0);
+                }
+            }
+            GGML_LOG_INFO("FlagOS Hexagon:%d: states dumped to %s.dev%d.* at length %lld\n", d.index, dump, d.index,
+                          (long long) d.length);
+        }
     }
     return FLAGOS_CORE_STATUS_SUCCESS;
 }
