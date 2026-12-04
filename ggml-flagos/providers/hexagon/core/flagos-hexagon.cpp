@@ -99,6 +99,7 @@ struct fm_program {
     int                 rows = 1;  // tokens per call
     std::vector<fm_arg> args;
     int                 input = -1, result = -1;  // argument indices
+    double              cost_ms = 0;  // a warm launch (measured at the warmup), for planning a ubatch's chunks
 };
 
 // A weight of the device's FlagMega part: where its GGUF bytes sit in the part's rdata image.
@@ -677,21 +678,7 @@ bool fm_bind(hexagon_device & d, hexagon_plan & plan) {
     return true;
 }
 
-const fm_program * pick_program(const hexagon_device & d, int64_t n) {
-    if (n == 1) {
-        return &d.programs.front();
-    }
-    const fm_program * best = nullptr;
-    for (size_t i = 1; i < d.programs.size(); ++i) {
-        const fm_program & p = d.programs[i];
-        if (p.rows >= n && (best == nullptr || p.rows < best->rows)) {
-            best = &p;
-        }
-    }
-    return best;
-}
-
-enum flagos_core_status fm_launch(hexagon_device & d, const fm_program & prog, unsigned flags) {
+enum flagos_core_status fm_launch(hexagon_device & d, const fm_program & prog, unsigned flags, double * ms = nullptr) {
     std::vector<int>                fds;
     std::vector<unsigned long long> offsets;
     for (const fm_arg & a : prog.args) {
@@ -711,7 +698,75 @@ enum flagos_core_status fm_launch(hexagon_device & d, const fm_program & prog, u
         GGML_LOG_INFO("FlagOS Hexagon:%d: program %u (%d rows) %.2f ms DSP, %.2f ms host\n", d.index, prog.id,
                       prog.rows, dsp_us / 1000.0, host_us / 1000.0);
     }
+    if (ms != nullptr) {
+        *ms = host_us / 1000.0;
+    }
     return FLAGOS_CORE_STATUS_SUCCESS;
+}
+
+// The chunks of an n-row ubatch, as FlagMega's own prefill planner (serving/hexagon_backend.prefill) takes them:
+// whole chunks of one size, then the rest in the smallest chunk that holds it (padded, valid rows) or one decode
+// step; of these plans and the exact one (largest chunks that fit, single tokens on the decode program), the one of
+// the least measured cost, then the fewest chunks.
+std::vector<std::pair<const fm_program *, int64_t>> plan_chunks(const hexagon_device & d, int64_t n) {
+    std::vector<std::pair<const fm_program *, int64_t>> best;
+    if (n == 1) {
+        best.emplace_back(&d.programs.front(), 1);
+        return best;
+    }
+    std::vector<const fm_program *> sizes;  // prefill programs, largest first
+    for (size_t i = 1; i < d.programs.size(); ++i) {
+        sizes.push_back(&d.programs[i]);
+    }
+    std::sort(sizes.begin(), sizes.end(), [](const fm_program * a, const fm_program * b) { return a->rows > b->rows; });
+    const fm_program * decode = &d.programs.front();
+    double best_cost = 0;
+    size_t best_chunks = 0;
+    auto consider = [&](std::vector<std::pair<const fm_program *, int64_t>> plan) {
+        double cost = 0;
+        for (const auto & c : plan) {
+            cost += c.first->cost_ms;
+        }
+        if (best.empty() || cost < best_cost || (cost == best_cost && plan.size() < best_chunks)) {
+            best_cost   = cost;
+            best_chunks = plan.size();
+            best        = std::move(plan);
+        }
+    };
+    {  // exact: the largest chunks that fit, single tokens on the decode program
+        std::vector<std::pair<const fm_program *, int64_t>> plan;
+        int64_t left = n;
+        for (const fm_program * p : sizes) {
+            while (left >= p->rows) {
+                plan.emplace_back(p, p->rows);
+                left -= p->rows;
+            }
+        }
+        while (left-- > 0) {
+            plan.emplace_back(decode, 1);
+        }
+        consider(std::move(plan));
+    }
+    for (const fm_program * top : sizes) {
+        const int64_t whole = n / top->rows, rest = n % top->rows;
+        std::vector<std::pair<const fm_program *, int64_t>> plan(size_t(whole), { top, top->rows });
+        if (rest == 1) {
+            plan.emplace_back(decode, 1);
+        } else if (rest > 1) {
+            const fm_program * tail = nullptr;
+            for (const fm_program * p : sizes) {
+                if (p->rows >= rest && p->rows <= 0x3ff && (tail == nullptr || p->rows < tail->rows)) {
+                    tail = p;
+                }
+            }
+            if (tail == nullptr) {
+                continue;
+            }
+            plan.emplace_back(tail, rest);
+        }
+        consider(std::move(plan));
+    }
+    return best;
 }
 
 enum flagos_core_status fm_replay(hexagon_device & d, const hexagon_plan & plan) {
@@ -728,13 +783,22 @@ enum flagos_core_status fm_replay(hexagon_device & d, const hexagon_plan & plan)
     if (!d.warmed) {
         d.warmed = true;
         if (d.dsp && !env_on("FLAGOS_HEXAGON_NO_WARMUP")) {
-            for (const fm_program & prog : d.programs) {
+            for (fm_program & prog : d.programs) {
                 const fm_arg & in = prog.args[prog.input];
                 std::memset(in.buf.base, 0, in.nbytes);
-                if (fm_launch(d, prog, 1u) != FLAGOS_CORE_STATUS_SUCCESS) {  // skip-head
-                    return FLAGOS_CORE_STATUS_FAILED;
+                for (int k = 0; k < 2; ++k) {  // the second launch is the warm cost
+                    if (fm_launch(d, prog, 1u, &prog.cost_ms) != FLAGOS_CORE_STATUS_SUCCESS) {  // skip-head
+                        return FLAGOS_CORE_STATUS_FAILED;
+                    }
+                    fm_reset(d);
                 }
-                fm_reset(d);
+            }
+            if (g_trace) {
+                std::string costs;
+                for (const fm_program & prog : d.programs) {
+                    costs += std::to_string(prog.rows) + ":" + std::to_string(prog.cost_ms).substr(0, 6) + " ";
+                }
+                GGML_LOG_INFO("FlagOS Hexagon:%d: warm costs (rows:ms) %s\n", d.index, costs.c_str());
             }
         }
     }
@@ -753,19 +817,11 @@ enum flagos_core_status fm_replay(hexagon_device & d, const hexagon_plan & plan)
     // last part's graph end in zero rows; its FlagMega program then skips the LM head (skip-head launch flag).
     const bool   want_logits = plan.output->ne[1] > 0;
     const size_t row_in = ids ? sizeof(int32_t) : size_t(plan.input->nb[1]);
-    for (int64_t done = 0; done < n;) {
-        const int64_t      rest = n - done;
-        const fm_program * prog = pick_program(d, rest);
-        int64_t            take = rest;
-        if (prog == nullptr) {  // longer than the largest chunk: run the largest, then the rest
-            prog = &d.programs[1];
-            for (size_t i = 1; i < d.programs.size(); ++i) {
-                if (d.programs[i].rows > prog->rows) {
-                    prog = &d.programs[i];
-                }
-            }
-            take = prog->rows;
-        }
+    const std::vector<std::pair<const fm_program *, int64_t>> chunks = plan_chunks(d, n);
+    int64_t done = 0;
+    for (const auto & chunk : chunks) {
+        const fm_program * prog = chunk.first;
+        const int64_t      take = chunk.second;
         const fm_arg & in  = prog->args[prog->input];
         const fm_arg & out = prog->args[prog->result];
         // input rows; a padded chunk repeats its last row (padded rows change no state: valid-rows flag)
