@@ -331,17 +331,33 @@ bool is_sequence_state(const hexagon_device * d, const ggml_tensor * t) {
     return false;
 }
 
+void check_state_fits(const hexagon_device * d, const ggml_tensor * t);
+
 // Layout 1: a weight held in the part's rdata; 2: a sequence state FlagMega holds itself; 0: plain bytes at the
 // tensor's own address.
 uint32_t rt_tensor_layout(void * p, const ggml_tensor * t) {
     const hexagon_device * d = dev_of(p);
-    return slot_of(d, t) != nullptr ? 1u : is_sequence_state(d, t) ? 2u : 0u;
+    if (slot_of(d, t) != nullptr) {
+        return 1u;
+    }
+    if (is_sequence_state(d, t)) {
+        check_state_fits(d, t);
+        return 2u;
+    }
+    return 0u;
 }
 
 // A relocated weight or a FlagMega-held state keeps only a placeholder in llama.cpp's buffer.
 size_t rt_tensor_alloc_size(void * p, const ggml_tensor * t) {
     const hexagon_device * d = dev_of(p);
-    return slot_of(d, t) != nullptr || is_sequence_state(d, t) ? HEXAGON_ALIGNMENT : ggml_nbytes(t);
+    if (slot_of(d, t) != nullptr) {
+        return HEXAGON_ALIGNMENT;
+    }
+    if (is_sequence_state(d, t)) {
+        check_state_fits(d, t);  // allocation is where llama.cpp's n_seq_max / n_ctx first show up
+        return HEXAGON_ALIGNMENT;
+    }
+    return ggml_nbytes(t);
 }
 
 // Scratch that absorbs llama.cpp's writes to a FlagMega-held state (clears, the warmup) and serves its reads (zeros).
@@ -367,6 +383,34 @@ int index_of(const std::vector<int> & v, int x) {
 const hexagon_buffer * state_buffer(const hexagon_device & d, const char * name) {
     auto it = d.states.find(name);
     return it != d.states.end() ? &it->second : nullptr;
+}
+
+// FlagMega holds one sequence with a fixed KV capacity (the build's --max-model-len). llama.cpp sizes its cache
+// tensors by n_seq_max (cache_r/s gain a sequence dimension) and n_ctx (cache_k/v cells): a cache tensor that does
+// not fit FlagMega's state would be read and written out of bounds, so refuse it (run llama-server with -np 1 and a
+// context no larger than the build's).
+void check_state_fits(const hexagon_device * d, const ggml_tensor * t) {
+    char kind = 0;
+    int  il   = -1;
+    if (std::sscanf(t->name, "cache_%c_l%d", &kind, &il) != 2) {
+        return;
+    }
+    const bool gdn = kind == 'r' || kind == 's';
+    const auto & layers = gdn ? d->gdn_layers : d->attn_layers;
+    const hexagon_buffer * b = state_buffer(*d, kind == 'r' ? "gdn_state_0" : kind == 's' ? "gdn_state_1" : "paged_state_0");
+    if (b == nullptr || layers.empty() || index_of(layers, il) < 0) {
+        return;
+    }
+    const size_t per_layer = gdn ? b->size / layers.size() : b->size / (layers.size() * 2);
+    if (ggml_nbytes(t) > per_layer) {
+        if (gdn) {
+            GGML_ABORT("FlagOS Hexagon:%d: %s is %zu bytes but FlagMega holds %zu per layer: FlagMega keeps one "
+                       "sequence; run with -np 1 (n_seq_max 1)", d->index, t->name, ggml_nbytes(t), per_layer);
+        }
+        GGML_ABORT("FlagOS Hexagon:%d: %s is %zu bytes but FlagMega holds %zu per layer: at most %zu cells (the "
+                   "build's context); run with -c <= %zu", d->index, t->name, ggml_nbytes(t), per_layer,
+                   per_layer / size_t(t->nb[1]), per_layer / size_t(t->nb[1]));
+    }
 }
 
 // Copy [soff, soff + sz) of llama.cpp's state tensor to (to_state) or from FlagMega's state. False: not mapped.
