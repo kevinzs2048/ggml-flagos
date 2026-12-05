@@ -29,6 +29,7 @@
 #include "ggml.h"
 
 #include <dlfcn.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -1001,6 +1002,24 @@ void q6_k_panel_row(const char * base, int64_t k, int64_t row, float * out) {
     }
 }
 
+// Debug (FLAGOS_HEXAGON_CHECKSUM=1: every launch's input and result bytes; =2: also every state at each replay):
+// 64-bit FNV-1a over 8-byte words, logged as "CKS ..." lines, for diffing two runs to the first launch whose inputs
+// (host/provider side) or outputs given equal inputs and states (device side) differ.
+uint64_t cks(const void * p, size_t n) {
+    const auto * w = static_cast<const uint64_t *>(p);
+    uint64_t     h = 1469598103934665603ull;
+    for (size_t i = 0; i < n / 8; ++i) {
+        h = (h ^ w[i]) * 1099511628211ull;
+    }
+    for (size_t i = n & ~size_t(7); i < n; ++i) {
+        h = (h ^ static_cast<const uint8_t *>(p)[i]) * 1099511628211ull;
+    }
+    return h;
+}
+int g_cks = -1;
+long long g_cks_seq = 0;
+FILE * g_cks_file = nullptr;  // FLAGOS_HEXAGON_CHECKSUM_FILE (default /tmp/flagos-cks-<pid>.log): servers drop backend logs
+
 enum flagos_core_status fm_replay(hexagon_device & d, const hexagon_plan & plan) {
     if (plan.lm_tail) {  // logits of the last output row; earlier rows are not produced by the FlagMega head
         ggml_tensor * o     = plan.output;
@@ -1014,6 +1033,20 @@ enum flagos_core_status fm_replay(hexagon_device & d, const hexagon_plan & plan)
     // the provider is probed, and a launch over the still-empty rdata would lay out zeros.
     if (!d.warmed) {
         d.warmed = true;
+        // As FlagMega's own backend does: the weights and the scratch pools are device-only between launches (the
+        // CPU never touches them after llama.cpp wrote the weights), so launches do no cache maintenance over them.
+        // Closing them now also writes the loaded weights back from the CPU caches before the first launch.
+        // FLAGOS_HEXAGON_HOST_POOLS=1 keeps them CPU-open (the earlier behaviour).
+        if (d.dsp && !env_on("FLAGOS_HEXAGON_HOST_POOLS")) {
+            g_fmh.set_host_access(d.index, d.rdata.base, 0);
+            for (const fm_program & prog : d.programs) {
+                for (const fm_arg & a : prog.args) {
+                    if (a.kind.rfind("pool.", 0) == 0 && a.kind != "pool.rdata") {
+                        g_fmh.set_host_access(d.index, a.buf.base, 0);
+                    }
+                }
+            }
+        }
         if (d.dsp && !env_on("FLAGOS_HEXAGON_NO_WARMUP")) {
             for (fm_program & prog : d.programs) {
                 const fm_arg & in = prog.args[prog.input];
@@ -1068,6 +1101,35 @@ enum flagos_core_status fm_replay(hexagon_device & d, const hexagon_plan & plan)
         GGML_LOG_ERROR("FlagOS Hexagon:%d: position %d but the part's state holds %lld tokens (no rewind yet)\n",
                        d.index, pos, (long long) d.length);
         return FLAGOS_CORE_STATUS_FAILED;
+    }
+    if (g_cks < 0) {
+        const char * e = std::getenv("FLAGOS_HEXAGON_CHECKSUM");
+        g_cks = e != nullptr ? std::atoi(e) : 0;
+        if (g_cks > 0) {
+            const char * f = std::getenv("FLAGOS_HEXAGON_CHECKSUM_FILE");
+            const std::string path = f != nullptr ? f : "/tmp/flagos-cks-" + std::to_string(getpid()) + ".log";
+            g_cks_file = std::fopen(path.c_str(), "w");
+        }
+    }
+    if (g_cks >= 2) {
+        std::string line;
+        for (const auto & kv : d.states) {
+            if (d.dsp) {
+                g_fmh.set_host_access(d.index, kv.second.base, 1);
+            }
+            char buf[96];
+            std::snprintf(buf, sizeof(buf), " %s=%016llx", kv.first.c_str(),
+                          (unsigned long long) cks(kv.second.base, kv.second.size));
+            line += buf;
+            if (d.dsp) {
+                g_fmh.set_host_access(d.index, kv.second.base, 0);
+            }
+        }
+        if (g_cks_file != nullptr) {
+            std::fprintf(g_cks_file, "CKS %lld dev %d states pos %d n %lld%s\n", g_cks_seq++, d.index, pos,
+                         (long long) plan.n_tokens, line.c_str());
+            std::fflush(g_cks_file);
+        }
     }
     const bool   ids    = plan.input->type == GGML_TYPE_I32;
     static const char * canary_env = std::getenv("FLAGOS_HEXAGON_CANARY");
@@ -1171,9 +1233,55 @@ enum flagos_core_status fm_replay(hexagon_device & d, const hexagon_plan & plan)
         if (!head) {
             flags |= 1u;  // skip-head: no logits wanted from this chunk
         }
+        // Debug (FLAGOS_HEXAGON_SELFTEST=N): on each device's first real chunk, launch it N extra times from a
+        // snapshot of the states (restored before each launch) and log the result hashes: equal hashes = the launch is
+        // repeatable within the process.
+        static const int selftest = std::getenv("FLAGOS_HEXAGON_SELFTEST") ? std::atoi(std::getenv("FLAGOS_HEXAGON_SELFTEST")) : 0;
+        static bool selftested[HEXAGON_MAX_DEVICES] = {};
+        if (selftest > 0 && !selftested[d.index] && g_cks_file != nullptr) {
+            selftested[d.index] = true;
+            std::map<std::string, std::vector<char>> snap;
+            for (const auto & kv : d.states) {
+                if (d.dsp) g_fmh.set_host_access(d.index, kv.second.base, 1);
+                snap[kv.first].assign(static_cast<char *>(kv.second.base), static_cast<char *>(kv.second.base) + kv.second.size);
+                if (d.dsp) g_fmh.set_host_access(d.index, kv.second.base, 0);
+            }
+            for (int t = 0; t < selftest; ++t) {
+                for (const auto & kv : d.states) {
+                    if (d.dsp) g_fmh.set_host_access(d.index, kv.second.base, 1);
+                    std::memcpy(kv.second.base, snap[kv.first].data(), kv.second.size);
+                    if (d.dsp) g_fmh.set_host_access(d.index, kv.second.base, 0);
+                }
+                if (fm_launch(d, *prog, flags) != FLAGOS_CORE_STATUS_SUCCESS) {
+                    return FLAGOS_CORE_STATUS_FAILED;
+                }
+                std::fprintf(g_cks_file, "SELF dev %d prog %u try %d in %016llx out %016llx\n", d.index, prog->id, t,
+                             (unsigned long long) cks(in.buf.base, in.nbytes), (unsigned long long) cks(out.buf.base, out.nbytes));
+                std::fflush(g_cks_file);
+            }
+            for (const auto & kv : d.states) {  // back to the snapshot for the real launch below
+                if (d.dsp) g_fmh.set_host_access(d.index, kv.second.base, 1);
+                std::memcpy(kv.second.base, snap[kv.first].data(), kv.second.size);
+                if (d.dsp) g_fmh.set_host_access(d.index, kv.second.base, 0);
+            }
+        }
+        const uint64_t in_cks = g_cks >= 1 ? cks(in.buf.base, in.nbytes) : 0;
+        if (g_cks_file != nullptr) {
+            std::fprintf(g_cks_file, "LAUNCH dev %d prog %u flags %x len %lld\n", d.index, prog->id, flags,
+                         (long long) d.length);
+            std::fflush(g_cks_file);
+        }
         const enum flagos_core_status st = fm_launch(d, *prog, flags);
         if (st != FLAGOS_CORE_STATUS_SUCCESS) {
             return st;
+        }
+        if (g_cks >= 1) {
+            if (g_cks_file != nullptr) {
+                std::fprintf(g_cks_file, "CKS %lld dev %d prog %u flags %x len %lld take %lld in %016llx out %016llx\n",
+                             g_cks_seq++, d.index, prog->id, flags, (long long) d.length, (long long) take,
+                             (unsigned long long) in_cks, (unsigned long long) cks(out.buf.base, out.nbytes));
+                std::fflush(g_cks_file);
+            }
         }
         if (out.name == "logits") {
             if (head) {  // the logits of the chunk's last valid row: llama.cpp's last output row
