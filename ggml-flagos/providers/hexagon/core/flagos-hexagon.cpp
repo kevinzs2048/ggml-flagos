@@ -955,8 +955,10 @@ std::vector<std::pair<const fm_program *, int64_t>> plan_chunks(const hexagon_de
 // Chunks of an n-row ubatch starting at KV position pos, with every 256-row chunk on a 256-cell KV page: FlagMega's
 // prefill (FlagMega-v81, v73) is not run-to-run deterministic for a 256-row chunk that straddles two pages (standalone,
 // measured 2026-12-05: aligned chunks bit-identical over every try, unaligned ones differ past ~1K tokens). So the rows
-// up to the next page boundary go in chunks below 256 rows, the rest in chunks of at most 256 (no 320: it would leave
-// the next chunk off the boundary). FLAGOS_HEXAGON_ALIGN_CHUNKS=0: the unconstrained plan.
+// up to the next page boundary go first (as valid rows of any chunk up to 256: a padded chunk's valid rows were
+// bit-identical in the same test; only its padding cells past the boundary differ, and the next chunk rewrites them
+// before anything reads them), the rest in chunks of at most 256 (no 320: it would leave the next chunk off the
+// boundary). FLAGOS_HEXAGON_ALIGN_CHUNKS=0: the unconstrained plan.
 std::vector<std::pair<const fm_program *, int64_t>> plan_chunks_at(const hexagon_device & d, int64_t n, int64_t pos) {
     static const bool align = [] {
         const char * e = std::getenv("FLAGOS_HEXAGON_ALIGN_CHUNKS");
@@ -968,11 +970,11 @@ std::vector<std::pair<const fm_program *, int64_t>> plan_chunks_at(const hexagon
     }
     const int64_t head = (page - pos % page) % page;
     if (n <= head) {
-        return plan_chunks(d, n, page - 1);
+        return plan_chunks(d, n, page);
     }
     std::vector<std::pair<const fm_program *, int64_t>> plan;
     if (head > 0) {
-        plan = plan_chunks(d, head, page - 1);
+        plan = plan_chunks(d, head, page);
     }
     for (auto & c : plan_chunks(d, n - head, page)) {
         plan.push_back(c);
