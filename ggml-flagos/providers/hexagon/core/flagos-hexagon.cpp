@@ -347,7 +347,7 @@ size_t rt_tensor_alloc_size(void * p, const ggml_tensor * t) {
 // Scratch that absorbs llama.cpp's writes to a FlagMega-held state (clears, the warmup) and serves its reads (zeros).
 std::vector<char> g_state_sink;
 
-// P2b (FLAGOS_HEXAGON_STATE_VIEWS=1): llama.cpp's cache_r/s/k/v tensors read and write FlagMega's own states, so
+// P2b (FLAGOS_HEXAGON_STATE_VIEWS, on unless =0): llama.cpp's cache_r/s/k/v tensors read and write FlagMega's own states, so
 // llama.cpp's state save/restore (prefix cache, context checkpoints) captures the real sequence state. Layouts
 // (checked on the board, 2026-12-05):
 //   cache_s_l{il} F32 [32][128][128]  = gdn_state_1 slice g (same order)
@@ -1157,7 +1157,10 @@ bool hexagon_probe_impl(ggml_backend_reg_t owner_reg) {
         count = 3;
     }
     g_verify = env_on("FLAGOS_HEXAGON_VERIFY_RDATA");
-    g_state_views = env_on("FLAGOS_HEXAGON_STATE_VIEWS");
+    {   // on by default: llama-server prefix caching (cache_prompt defaults to true) needs the real state; =0 turns it off
+        const char * sv = std::getenv("FLAGOS_HEXAGON_STATE_VIEWS");
+        g_state_views = sv == nullptr || std::strcmp(sv, "0") != 0;
+    }
     const std::vector<std::string> libs  = split_list(std::getenv("FLAGOS_HEXAGON_LIBS"));
     const std::vector<std::string> parts = split_list(std::getenv("FLAGOS_HEXAGON_PARTS"));
     if (!parts.empty() && (int) parts.size() != count) {
