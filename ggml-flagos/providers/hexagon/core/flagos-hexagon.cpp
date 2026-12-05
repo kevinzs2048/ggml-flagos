@@ -969,6 +969,38 @@ void q8_0_panel_row(const char * base, int64_t k, int64_t row, float * out) {
     }
 }
 
+// One row of a Q6_K matrix in FlagMega's in-place K-quant panel layout (kquant_hvx.h, the inverse of
+// kq_repack_unit<q6_k>): panels of 32 rows, units of 512 columns (two blocks per row) of 13440 bytes; per block b
+// at b * 6656: [4 x 1024 B nibbles][4 x 512 B high pairs][512 B int8 scales], then the units' FP16 d at 13312.
+// Values as FlagMega's decode<q6_k>: (d * scale) * (code - 32).
+void q6_k_panel_row(const char * base, int64_t k, int64_t row, float * out) {
+    const size_t  row_bytes = size_t(k / 256) * 210;
+    const auto *  panel     = reinterpret_cast<const uint8_t *>(base) + size_t(row / 32) * row_bytes * 32;
+    const int     c         = int(row % 32);
+    for (int64_t u = 0; u < k / 512; ++u) {
+        const uint8_t * unit = panel + size_t(u) * 13440;
+        for (int b = 0; b < 2; ++b) {
+            const uint8_t * blk = unit + b * 6656;
+            ggml_fp16_t     h;
+            std::memcpy(&h, unit + 13312 + (2 * c + b) * 2, 2);
+            const float d   = GGML_FP16_TO_FP32(h);
+            float *     dst = out + (2 * u + b) * 256;
+            for (int t = 0; t < 4; ++t) {
+                for (int j = 0; j < 32; ++j) {
+                    const int     p = j / 2, r = j % 2, v = p / 2, lane = (p % 2) * 64 + 2 * c + r;
+                    const uint8_t nib = blk[t * 1024 + v * 128 + lane];
+                    const uint8_t hi  = (blk[4096 + t * 512 + (v / 2) * 128 + lane] >> (4 * (v % 2))) & 15;
+                    const int     ca  = int((nib & 15) | ((hi & 3) << 4)) - 32;
+                    const int     ch  = int((nib >> 4) | ((hi >> 2) << 4)) - 32;
+                    const int     col_a = 64 * t + j, col_h = 64 * t + 32 + j;
+                    dst[col_a] = (d * float(static_cast<int8_t>(blk[6144 + (col_a / 16) * 32 + c]))) * float(ca);
+                    dst[col_h] = (d * float(static_cast<int8_t>(blk[6144 + (col_h / 16) * 32 + c]))) * float(ch);
+                }
+            }
+        }
+    }
+}
+
 enum flagos_core_status fm_replay(hexagon_device & d, const hexagon_plan & plan) {
     if (plan.lm_tail) {  // logits of the last output row; earlier rows are not produced by the FlagMega head
         ggml_tensor * o     = plan.output;
@@ -1071,9 +1103,11 @@ enum flagos_core_status fm_replay(hexagon_device & d, const hexagon_plan & plan)
                                           : static_cast<const char *>(plan.embd->data);
             if (es != nullptr && owner != &d && owner->dsp && owner->warmed) {
                 const int64_t k = plan.embd->ne[0], rows = plan.embd->ne[1];
-                if (plan.embd->type != GGML_TYPE_Q8_0 || rows % 32 != 0 || k % 64 != 0) {
-                    GGML_LOG_ERROR("FlagOS Hexagon:%d: token_embd %s [%lld, %lld] in part %d's rdata: only a Q8_0 panel "
-                                   "layout is read back (build part 0 with its own embedding)\n", d.index,
+                const bool q8 = plan.embd->type == GGML_TYPE_Q8_0 && k % 64 == 0;
+                const bool q6 = plan.embd->type == GGML_TYPE_Q6_K && k % 512 == 0;
+                if (!(q8 || q6) || rows % 32 != 0) {
+                    GGML_LOG_ERROR("FlagOS Hexagon:%d: token_embd %s [%lld, %lld] in part %d's rdata: only Q8_0 / Q6_K "
+                                   "panel layouts are read back (build part 0 with its own embedding)\n", d.index,
                                    ggml_type_name(plan.embd->type), (long long) k, (long long) rows, owner->index);
                     return FLAGOS_CORE_STATUS_FAILED;
                 }
@@ -1114,7 +1148,7 @@ enum flagos_core_status fm_replay(hexagon_device & d, const hexagon_plan & plan)
                 const char * row = embd_base + size_t(tok) * plan.embd->nb[1];
                 float *      dst = reinterpret_cast<float *>(static_cast<char *>(in.buf.base)) + r * hidden;
                 if (embd_panels) {
-                    q8_0_panel_row(embd_base, hidden, tok, dst);
+                    (plan.embd->type == GGML_TYPE_Q6_K ? q6_k_panel_row : q8_0_panel_row)(embd_base, hidden, tok, dst);
                 } else if (embd_to_float != nullptr) {
                     embd_to_float(row, dst, hidden);
                 } else {
