@@ -29,6 +29,7 @@
 #include "ggml.h"
 
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -1472,6 +1473,32 @@ bool rt_plan_build(void * p, void * plan_opaque, ggml_cgraph * g, bool, flagos_c
     return true;
 }
 
+// CPU wake-up latency hold for the length of one replay (FLAGOS_HEXAGON_CPU_LATENCY_US, default 0; "off": none).
+// A launch blocks the calling thread on the DSP for 18-28 ms (decode); from a deep idle state the CPU then answers
+// the DSP late. 9075, W4A16 4K, 47 decode tokens: without 71.31 / 74.06 ms/token (RPC beyond the DSP time 0.8 or
+// 1.7 ms per launch), with 0 70.89 / 70.84 (0.4 ms); prefill unchanged. Held only inside a replay, so an idle server
+// lets the CPUs sleep (FlagMega's FLAGMEGA_HEXAGON_CPU_LATENCY_US holds it for the whole session).
+struct cpu_latency_hold {
+    int fd = -1;
+    cpu_latency_hold() {
+        static const char * env = std::getenv("FLAGOS_HEXAGON_CPU_LATENCY_US");
+        if (env != nullptr && std::strcmp(env, "off") == 0) {
+            return;
+        }
+        const int32_t us = env != nullptr ? int32_t(std::atoi(env)) : 0;
+        fd = open("/dev/cpu_dma_latency", O_WRONLY | O_CLOEXEC);
+        if (fd >= 0 && write(fd, &us, sizeof(us)) != ssize_t(sizeof(us))) {
+            close(fd);
+            fd = -1;
+        }
+    }
+    ~cpu_latency_hold() {
+        if (fd >= 0) {
+            close(fd);
+        }
+    }
+};
+
 enum flagos_core_status rt_replay(void *, void *, void * plan_opaque, size_t first, size_t count, void *, void *,
                                   size_t, uint32_t) {
     auto * plan = static_cast<hexagon_plan *>(plan_opaque);
@@ -1484,6 +1511,7 @@ enum flagos_core_status rt_replay(void *, void *, void * plan_opaque, size_t fir
         return FLAGOS_CORE_STATUS_SUCCESS;
     }
     if (plan->fm) {
+        const cpu_latency_hold hold;
         return fm_replay(*plan->device, *plan);
     }
     ggml_backend_t cpu = cpu_backend();
