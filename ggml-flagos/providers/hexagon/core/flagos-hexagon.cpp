@@ -952,17 +952,19 @@ std::vector<std::pair<const fm_program *, int64_t>> plan_chunks(const hexagon_de
     return best;
 }
 
-// Chunks of an n-row ubatch starting at KV position pos, with every 256-row chunk on a 256-cell KV page: FlagMega's
-// prefill (FlagMega-v81, v73) is not run-to-run deterministic for a 256-row chunk that straddles two pages (standalone,
-// measured 2026-12-05: aligned chunks bit-identical over every try, unaligned ones differ past ~1K tokens). So the rows
-// up to the next page boundary go first (as valid rows of any chunk up to 256: a padded chunk's valid rows were
-// bit-identical in the same test; only its padding cells past the boundary differ, and the next chunk rewrites them
-// before anything reads them), the rest in chunks of at most 256 (no 320: it would leave the next chunk off the
-// boundary). FLAGOS_HEXAGON_ALIGN_CHUNKS=0: the unconstrained plan.
+// Chunks of an n-row ubatch starting at KV position pos. FLAGOS_HEXAGON_ALIGN_CHUNKS=1 keeps every 256-row chunk on a
+// 256-cell KV page, for FlagMega libraries built with FlagMega-v81's own prefill attention on v73: that kernel is not
+// run-to-run deterministic for a 256-row chunk that straddles two pages (past ~1K tokens; the rows in the next page).
+// Then the rows up to the next page boundary go first (as valid rows of any chunk up to 256: a padded chunk's valid
+// rows are bit-identical; only its padding cells past the boundary differ, and the next chunk rewrites them before
+// anything reads them), the rest in chunks of at most 256 (no 320: it would leave the next chunk off the boundary).
+// Off by default: v73 builds since FlagMega 7a2f220 use the FlagTree kernel, deterministic for any chunk (W4A16 and
+// W8A16 4K chats, every launch checksum equal over runs), and the free plan is faster (W4A16 4K chat on 9075:
+// 4118-token prompt 8.22-8.28 s vs 8.41-8.47 s aligned, 510 tokens resumed at 3606 1.27 s vs 1.45-1.46 s).
 std::vector<std::pair<const fm_program *, int64_t>> plan_chunks_at(const hexagon_device & d, int64_t n, int64_t pos) {
     static const bool align = [] {
         const char * e = std::getenv("FLAGOS_HEXAGON_ALIGN_CHUNKS");
-        return e == nullptr || std::strcmp(e, "0") != 0;
+        return e != nullptr && std::strcmp(e, "0") != 0;
     }();
     constexpr int64_t page = 256;
     if (!align || n == 1) {
