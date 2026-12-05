@@ -889,7 +889,7 @@ enum flagos_core_status fm_launch(hexagon_device & d, const fm_program & prog, u
 // whole chunks of one size, then the rest in the smallest chunk that holds it (padded, valid rows) or one decode
 // step; of these plans and the exact one (largest chunks that fit, single tokens on the decode program), the one of
 // the least measured cost, then the fewest chunks.
-std::vector<std::pair<const fm_program *, int64_t>> plan_chunks(const hexagon_device & d, int64_t n) {
+std::vector<std::pair<const fm_program *, int64_t>> plan_chunks(const hexagon_device & d, int64_t n, int max_rows = 1 << 30) {
     std::vector<std::pair<const fm_program *, int64_t>> best;
     if (n == 1) {
         best.emplace_back(&d.programs.front(), 1);
@@ -897,7 +897,9 @@ std::vector<std::pair<const fm_program *, int64_t>> plan_chunks(const hexagon_de
     }
     std::vector<const fm_program *> sizes;  // prefill programs, largest first
     for (size_t i = 1; i < d.programs.size(); ++i) {
-        sizes.push_back(&d.programs[i]);
+        if (d.programs[i].rows <= max_rows) {
+            sizes.push_back(&d.programs[i]);
+        }
     }
     std::sort(sizes.begin(), sizes.end(), [](const fm_program * a, const fm_program * b) { return a->rows > b->rows; });
     const fm_program * decode = &d.programs.front();
@@ -948,6 +950,34 @@ std::vector<std::pair<const fm_program *, int64_t>> plan_chunks(const hexagon_de
         consider(std::move(plan));
     }
     return best;
+}
+
+// Chunks of an n-row ubatch starting at KV position pos, with every 256-row chunk on a 256-cell KV page: FlagMega's
+// prefill (FlagMega-v81, v73) is not run-to-run deterministic for a 256-row chunk that straddles two pages (standalone,
+// measured 2026-12-05: aligned chunks bit-identical over every try, unaligned ones differ past ~1K tokens). So the rows
+// up to the next page boundary go in chunks below 256 rows, the rest in chunks of at most 256 (no 320: it would leave
+// the next chunk off the boundary). FLAGOS_HEXAGON_ALIGN_CHUNKS=0: the unconstrained plan.
+std::vector<std::pair<const fm_program *, int64_t>> plan_chunks_at(const hexagon_device & d, int64_t n, int64_t pos) {
+    static const bool align = [] {
+        const char * e = std::getenv("FLAGOS_HEXAGON_ALIGN_CHUNKS");
+        return e == nullptr || std::strcmp(e, "0") != 0;
+    }();
+    constexpr int64_t page = 256;
+    if (!align || n == 1) {
+        return plan_chunks(d, n);
+    }
+    const int64_t head = (page - pos % page) % page;
+    if (n <= head) {
+        return plan_chunks(d, n, page - 1);
+    }
+    std::vector<std::pair<const fm_program *, int64_t>> plan;
+    if (head > 0) {
+        plan = plan_chunks(d, head, page - 1);
+    }
+    for (auto & c : plan_chunks(d, n - head, page)) {
+        plan.push_back(c);
+    }
+    return plan;
 }
 
 // One row of a Q8_0 matrix that a FlagMega program has rearranged in place into its HVX panel layout (FlagMega
@@ -1190,7 +1220,7 @@ enum flagos_core_status fm_replay(hexagon_device & d, const hexagon_plan & plan)
             }
         }
     }
-    const std::vector<std::pair<const fm_program *, int64_t>> chunks = plan_chunks(d, n);
+    const std::vector<std::pair<const fm_program *, int64_t>> chunks = plan_chunks_at(d, n, d.length);
     int64_t done = 0;
     for (const auto & chunk : chunks) {
         const fm_program * prog = chunk.first;
