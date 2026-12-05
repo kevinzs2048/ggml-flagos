@@ -192,6 +192,28 @@ bool fmh_load() {
            bind_sym(g_fmh.handle, "fmh_launch_program", g_fmh.launch_program);
 }
 
+// fmh_alloc with retries. On 9075 the kernel's FastRPC map of a fresh dmabuf ("failed to map buffer") fails now and then
+// at a server start (seen with W8A16, 1.19 GB rdata); fmh_alloc frees everything of a failed try. 4 tries over 14 s
+// all failed once while a new process 420 s later succeeded, so: up to 7 tries, 2..64 s apart (126 s), each logged.
+int fmh_alloc_retry(int index, size_t bytes, int * fd, void ** base) {
+    int rc = 0;
+    for (int k = 0; k < 7; ++k) {
+        if (k > 0) {
+            GGML_LOG_WARN("FlagOS Hexagon:%d: dmabuf of %zu bytes failed (%d), retry %d in %d s\n", index, bytes, rc, k,
+                          1 << k);
+            sleep(1u << k);
+        }
+        rc = g_fmh.alloc(index, bytes, fd, base);
+        if (rc == 0) {
+            if (k > 0) {
+                GGML_LOG_WARN("FlagOS Hexagon:%d: dmabuf of %zu bytes ok on retry %d\n", index, bytes, k);
+            }
+            return 0;
+        }
+    }
+    return rc;
+}
+
 hexagon_device * dev_of(void * p) {
     return static_cast<hexagon_device *>(p);
 }
@@ -232,7 +254,7 @@ enum flagos_core_status rt_buffer_alloc(void * p, void *, size_t size, void ** o
     if (d->dsp) {
         int    fd   = -1;
         void * addr = nullptr;
-        const int rc = g_fmh.alloc(d->index, size, &fd, &addr);
+        const int rc = fmh_alloc_retry(d->index, size, &fd, &addr);
         if (rc != 0) {
             GGML_LOG_ERROR("FlagOS Hexagon:%d: dmabuf allocation of %zu bytes failed (%d)\n", d->index, size, rc);
             delete b;
@@ -599,7 +621,7 @@ bool load_part(hexagon_device & d) {
     total        = (total + 4095) & ~size_t(4095);  // FlagMega pads its rdata pool past the last entry
     d.rdata.size = total;
     if (d.dsp) {
-        if (g_fmh.alloc(d.index, total, &d.rdata.fd, &d.rdata.base) != 0) {
+        if (fmh_alloc_retry(d.index, total, &d.rdata.fd, &d.rdata.base) != 0) {
             GGML_LOG_WARN("FlagOS Hexagon:%d: rdata dmabuf of %zu bytes failed\n", d.index, total);
             return false;
         }
@@ -668,7 +690,7 @@ void verify_part(hexagon_device & d) {
 bool alloc_buffer(hexagon_device & d, size_t bytes, hexagon_buffer & out) {
     out.size = bytes;
     if (d.dsp) {
-        if (g_fmh.alloc(d.index, bytes, &out.fd, &out.base) != 0) {
+        if (fmh_alloc_retry(d.index, bytes, &out.fd, &out.base) != 0) {
             return false;
         }
     } else if (posix_memalign(&out.base, 4096, bytes) != 0) {
