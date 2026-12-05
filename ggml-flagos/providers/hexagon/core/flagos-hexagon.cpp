@@ -33,6 +33,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -892,15 +893,17 @@ enum flagos_core_status fm_launch(hexagon_device & d, const fm_program & prog, u
     int                entry = 0;
     unsigned long long dsp_us = 0;
     double             host_us = 0;
+    const auto t_call = std::chrono::steady_clock::now();
     const int rc = g_fmh.launch_program(d.index, prog.id | (flags << 16), int(fds.size()), fds.data(), offsets.data(),
                                         &entry, &dsp_us, &host_us);
+    const double call_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_call).count();
     if (rc != 0 || entry != 0) {
         GGML_LOG_ERROR("FlagOS Hexagon:%d: program %u launch failed (rc %d, entry %d)\n", d.index, prog.id, rc, entry);
         return FLAGOS_CORE_STATUS_FAILED;
     }
     if (g_trace) {
-        GGML_LOG_INFO("FlagOS Hexagon:%d: program %u (%d rows) %.2f ms DSP, %.2f ms host\n", d.index, prog.id,
-                      prog.rows, dsp_us / 1000.0, host_us / 1000.0);
+        GGML_LOG_INFO("FlagOS Hexagon:%d: program %u (%d rows) %.2f ms DSP, %.2f ms host, %.2f ms call\n", d.index,
+                      prog.id, prog.rows, dsp_us / 1000.0, host_us / 1000.0, call_ms);
     }
     if (ms != nullptr) {
         *ms = host_us / 1000.0;
@@ -1511,8 +1514,24 @@ enum flagos_core_status rt_replay(void *, void *, void * plan_opaque, size_t fir
         return FLAGOS_CORE_STATUS_SUCCESS;
     }
     if (plan->fm) {
-        const cpu_latency_hold hold;
-        return fm_replay(*plan->device, *plan);
+        // TRACE: a replay's wall time and the time since the previous replay ended (llama.cpp's share between them).
+        static std::chrono::steady_clock::time_point prev_end;
+        const auto t0 = std::chrono::steady_clock::now();
+        enum flagos_core_status st;
+        {
+            const cpu_latency_hold hold;
+            st = fm_replay(*plan->device, *plan);
+        }
+        if (g_trace) {
+            const auto   t1  = std::chrono::steady_clock::now();
+            const double gap = prev_end.time_since_epoch().count() == 0
+                                   ? 0.0
+                                   : std::chrono::duration<double, std::milli>(t0 - prev_end).count();
+            GGML_LOG_INFO("FlagOS Hexagon:%d: replay %.2f ms, %.2f ms since previous replay\n", plan->device->index,
+                          std::chrono::duration<double, std::milli>(t1 - t0).count(), gap);
+            prev_end = t1;
+        }
+        return st;
     }
     ggml_backend_t cpu = cpu_backend();
     if (cpu == nullptr) {
