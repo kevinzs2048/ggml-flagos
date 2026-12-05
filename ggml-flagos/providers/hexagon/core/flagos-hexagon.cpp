@@ -83,6 +83,7 @@ struct hexagon_plan {
     ggml_tensor * input  = nullptr;  // token ids (I32 [n]) of the first part, else the hidden rows (F32 [hidden, n])
     ggml_tensor * output = nullptr;  // the part's last node: hidden rows, or the logits of the output rows
     ggml_tensor * pos    = nullptr;  // inp_pos (I32 [n])
+    ggml_tensor * embd   = nullptr;  // token_embd when the graph starts at the token ids (GET_ROWS)
     int64_t       n_tokens = 0;
 };
 
@@ -308,12 +309,38 @@ enum flagos_core_status rt_mem_copy_d2d(void *, void * dst, size_t doff, void * 
 // P2a: weights in the FlagMega part's rdata layout (ggml-flagos custom-layout path)
 //
 
-const rdata_slot * slot_of(const hexagon_device * d, const ggml_tensor * t) {
+const rdata_slot * own_slot(const hexagon_device * d, const ggml_tensor * t) {
     if (d->slots.empty() || t == nullptr) {
         return nullptr;
     }
     auto it = d->slots.find(t->name);
     return it != d->slots.end() && it->second.nbytes == ggml_nbytes(t) ? &it->second : nullptr;
+}
+
+// The rdata slot holding a weight: the device's own part, else another part's (an alias: llama.cpp placed the
+// weight on this device but only another part reads it, e.g. token_embd when part 0 takes hidden rows and the
+// provider does the embedding from the LM head's copy). *owner: the device whose rdata holds the slot.
+const rdata_slot * slot_of(const hexagon_device * d, const ggml_tensor * t, const hexagon_device ** owner = nullptr) {
+    if (const rdata_slot * s = own_slot(d, t)) {
+        if (owner != nullptr) {
+            *owner = d;
+        }
+        return s;
+    }
+    if (d->slots.empty()) {  // not a FlagMega part device
+        return nullptr;
+    }
+    for (int i = 0; i < g_count; ++i) {
+        if (&g_devices[i] != d) {
+            if (const rdata_slot * s = own_slot(&g_devices[i], t)) {
+                if (owner != nullptr) {
+                    *owner = &g_devices[i];
+                }
+                return s;
+            }
+        }
+    }
+    return nullptr;
 }
 
 // llama.cpp's KV and recurrent-state tensors of a part whose graphs run as FlagMega programs: FlagMega keeps its
@@ -459,7 +486,8 @@ bool state_xfer(hexagon_device & d, const ggml_tensor * t, size_t soff, size_t s
 }
 
 char * tensor_bytes(hexagon_device * d, const ggml_tensor * storage, size_t soff, size_t sz, rdata_slot ** slot_out) {
-    rdata_slot * s = const_cast<rdata_slot *>(slot_of(d, storage));
+    const hexagon_device * owner = d;
+    rdata_slot * s = const_cast<rdata_slot *>(slot_of(d, storage, &owner));
     *slot_out      = s;
     if (s == nullptr && is_sequence_state(d, storage)) {
         if (g_state_sink.size() < sz) {
@@ -471,7 +499,7 @@ char * tensor_bytes(hexagon_device * d, const ggml_tensor * storage, size_t soff
         if (soff + sz > s->nbytes) {
             return nullptr;
         }
-        return static_cast<char *>(d->rdata.base) + s->offset + soff;
+        return static_cast<char *>(owner->rdata.base) + s->offset + soff;
     }
     return static_cast<char *>(storage->data) + soff;
 }
@@ -498,7 +526,8 @@ enum flagos_core_status rt_tensor_set(void * p, ggml_tensor * storage, const voi
             continue;
         }
         auto it = o.slots.find(storage->name);
-        if (it != o.slots.end() && it->second.nbytes == ggml_nbytes(storage) && soff + sz <= it->second.nbytes) {
+        if (it != o.slots.end() && &it->second != s && it->second.nbytes == ggml_nbytes(storage) &&
+            soff + sz <= it->second.nbytes) {
             std::memcpy(static_cast<char *>(o.rdata.base) + it->second.offset + soff, data, sz);
             it->second.filled += sz;
         }
@@ -812,6 +841,7 @@ bool fm_bind(hexagon_device & d, hexagon_plan & plan) {
     }
     if (first->op == GGML_OP_GET_ROWS && first->src[1] != nullptr && first->src[1]->type == GGML_TYPE_I32) {
         plan.input    = first->src[1];
+        plan.embd     = first->src[0];
         plan.n_tokens = plan.input->ne[0];
     } else if (first->op == GGML_OP_RMS_NORM && first->src[0] != nullptr && first->src[0]->type == GGML_TYPE_F32) {
         plan.input    = first->src[0];
@@ -919,6 +949,26 @@ std::vector<std::pair<const fm_program *, int64_t>> plan_chunks(const hexagon_de
     return best;
 }
 
+// One row of a Q8_0 matrix that a FlagMega program has rearranged in place into its HVX panel layout (FlagMega
+// codegen/cpp/ftt/include/ftt/arch/hexagon/q8_0_hvx.h, q8_0_panel_value): panels of 32 rows; per 64 columns a tile
+// pair of 2176 bytes = [1024 B quants of block 2t][1024 B quants of block 2t + 1][128 B FP16 scales], quant byte
+// (lane / 2) * 64 + 2 * row_in_panel + lane % 2, scale of row c / block parity p at halfword 2 c + p.
+void q8_0_panel_row(const char * base, int64_t k, int64_t row, float * out) {
+    const size_t row_bytes = size_t(k / 32) * 34, pair = 2176, tile = 1024;
+    const char * panel  = base + size_t(row / 32) * row_bytes * 32;
+    const int64_t column = row % 32;
+    for (int64_t b = 0; b < k / 32; ++b) {
+        const char * tiles = panel + size_t(b / 2) * pair;
+        ggml_fp16_t  h;
+        std::memcpy(&h, tiles + 2 * tile + size_t(2 * column + b % 2) * 2, 2);
+        const float  dsc = GGML_FP16_TO_FP32(h);
+        const char * q   = tiles + size_t(b % 2) * tile + 2 * column;
+        for (int lane = 0; lane < 32; ++lane) {
+            out[b * 32 + lane] = dsc * float(static_cast<int8_t>(q[(lane / 2) * 64 + lane % 2]));
+        }
+    }
+}
+
 enum flagos_core_status fm_replay(hexagon_device & d, const hexagon_plan & plan) {
     if (plan.lm_tail) {  // logits of the last output row; earlier rows are not produced by the FlagMega head
         ggml_tensor * o     = plan.output;
@@ -1006,6 +1056,44 @@ enum flagos_core_status fm_replay(hexagon_device & d, const hexagon_plan & plan)
     // last part's graph end in zero rows; its FlagMega program then skips the LM head (skip-head launch flag).
     const bool   want_logits = plan.output->ne[1] > 0;
     const size_t row_in = ids ? sizeof(int32_t) : size_t(plan.input->nb[1]);
+    // A part 0 built with hidden input (no token_embd in its rdata): the embedding rows come from the one copy of
+    // token_embd (the last part's LM head slot), dequantized to F32 here as FlagMega's embedding does (Q8_0: the
+    // F16 scale times the int8, exact in F32).
+    const char * embd_base = nullptr;
+    ggml_to_float_t embd_to_float = nullptr;
+    bool embd_panels = false;  // the owning part has launched: its LM head took FlagMega's panel layout in place
+    if (ids && plan.embd != nullptr) {
+        const fm_program & p0 = d.programs.front();
+        if (p0.args[p0.input].name == "hidden") {
+            const hexagon_device * owner = nullptr;
+            const rdata_slot *     es    = slot_of(&d, plan.embd, &owner);
+            embd_base     = es != nullptr ? static_cast<const char *>(owner->rdata.base) + es->offset
+                                          : static_cast<const char *>(plan.embd->data);
+            if (es != nullptr && owner != &d && owner->dsp && owner->warmed) {
+                const int64_t k = plan.embd->ne[0], rows = plan.embd->ne[1];
+                if (plan.embd->type != GGML_TYPE_Q8_0 || rows % 32 != 0 || k % 64 != 0) {
+                    GGML_LOG_ERROR("FlagOS Hexagon:%d: token_embd %s [%lld, %lld] in part %d's rdata: only a Q8_0 panel "
+                                   "layout is read back (build part 0 with its own embedding)\n", d.index,
+                                   ggml_type_name(plan.embd->type), (long long) k, (long long) rows, owner->index);
+                    return FLAGOS_CORE_STATUS_FAILED;
+                }
+                embd_panels = true;
+                static bool invalidated[HEXAGON_MAX_DEVICES] = {};
+                if (!invalidated[owner->index]) {  // the DSP rewrote these bytes: drop the host's cached lines once
+                    invalidated[owner->index] = true;
+                    g_fmh.set_host_access(owner->index, owner->rdata.base, 1);
+                    g_fmh.set_host_access(owner->index, owner->rdata.base, 0);
+                }
+            }
+            embd_to_float = plan.embd->type == GGML_TYPE_F32 ? nullptr : ggml_get_type_traits(plan.embd->type)->to_float;
+            const size_t hidden_bytes = size_t(plan.embd->ne[0]) * sizeof(float);
+            if (p0.args[p0.input].nbytes != hidden_bytes || (embd_to_float == nullptr && plan.embd->type != GGML_TYPE_F32)) {
+                GGML_LOG_ERROR("FlagOS Hexagon:%d: hidden input of %zu bytes per row, token_embd %s rows of %zu\n",
+                               d.index, p0.args[p0.input].nbytes, ggml_type_name(plan.embd->type), hidden_bytes);
+                return FLAGOS_CORE_STATUS_FAILED;
+            }
+        }
+    }
     const std::vector<std::pair<const fm_program *, int64_t>> chunks = plan_chunks(d, n);
     int64_t done = 0;
     for (const auto & chunk : chunks) {
@@ -1015,9 +1103,33 @@ enum flagos_core_status fm_replay(hexagon_device & d, const hexagon_plan & plan)
         const fm_arg & out = prog->args[prog->result];
         // input rows; a padded chunk repeats its last row (padded rows change no state: valid-rows flag)
         const char * src = static_cast<const char *>(plan.input->data) + done * row_in;
-        for (int64_t r = 0; r < prog->rows; ++r) {
-            std::memcpy(static_cast<char *>(in.buf.base) + r * row_in, src + std::min<int64_t>(r, take - 1) * row_in,
-                        row_in);
+        if (embd_base != nullptr) {
+            const int64_t hidden = plan.embd->ne[0];
+            for (int64_t r = 0; r < prog->rows; ++r) {
+                const int32_t tok = reinterpret_cast<const int32_t *>(src)[std::min<int64_t>(r, take - 1)];
+                if (tok < 0 || tok >= plan.embd->ne[1]) {
+                    GGML_LOG_ERROR("FlagOS Hexagon:%d: token id %d out of range\n", d.index, tok);
+                    return FLAGOS_CORE_STATUS_FAILED;
+                }
+                const char * row = embd_base + size_t(tok) * plan.embd->nb[1];
+                float *      dst = reinterpret_cast<float *>(static_cast<char *>(in.buf.base)) + r * hidden;
+                if (embd_panels) {
+                    q8_0_panel_row(embd_base, hidden, tok, dst);
+                } else if (embd_to_float != nullptr) {
+                    embd_to_float(row, dst, hidden);
+                } else {
+                    std::memcpy(dst, row, size_t(hidden) * sizeof(float));
+                }
+                if (g_trace && r == 0) {
+                    GGML_LOG_INFO("FlagOS Hexagon:%d: embed token %d (%s, row stride %zu): %g %g %g %g\n", d.index, tok,
+                                  ggml_type_name(plan.embd->type), size_t(plan.embd->nb[1]), dst[0], dst[1], dst[2], dst[3]);
+                }
+            }
+        } else {
+            for (int64_t r = 0; r < prog->rows; ++r) {
+                std::memcpy(static_cast<char *>(in.buf.base) + r * row_in, src + std::min<int64_t>(r, take - 1) * row_in,
+                            row_in);
+            }
         }
         const bool     last  = done + take == n;
         const bool     head  = last && want_logits;
