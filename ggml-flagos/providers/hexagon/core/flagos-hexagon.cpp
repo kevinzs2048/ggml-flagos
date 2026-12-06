@@ -601,7 +601,21 @@ enum flagos_core_status rt_buffer_alloc(void * p, void *, size_t size, void ** o
     }
     auto *           b = new hexagon_buffer();
     b->size            = size;
-    if (d->dsp) {
+    // With FlagMega parts the DSP reads only the placed buffers above (weight chunks, states) and the programs' own
+    // arguments: llama.cpp's other buffers (the graphs' compute buffers, among them the tied LM head's ~500 MB logits
+    // graph on token_embd's device) are host-only, so they take no space in the session's 32-bit IOVA range, where
+    // a large size-aligned mapping can fail. Zero-filled like a fresh dmabuf. FLAGOS_HEXAGON_DMABUF_COMPUTE=1: dmabuf.
+    static const bool dmabuf_compute = env_on("FLAGOS_HEXAGON_DMABUF_COMPUTE");
+    if (d->dsp && g_place && !dmabuf_compute) {
+        if (posix_memalign(&b->base, 4096, size) != 0) {
+            b->base = nullptr;
+        }
+        if (b->base == nullptr) {
+            delete b;
+            return FLAGOS_CORE_STATUS_ALLOC_FAILED;
+        }
+        std::memset(b->base, 0, size);
+    } else if (d->dsp) {
         int    fd   = -1;
         void * addr = nullptr;
         const int rc = fmh_alloc_once(d->index, size, &fd, &addr);
@@ -625,7 +639,7 @@ enum flagos_core_status rt_buffer_alloc(void * p, void *, size_t size, void ** o
     d->allocated += size;
     if (g_trace) {
         GGML_LOG_INFO("FlagOS Hexagon:%d: buffer %zu MiB (%s), device total %zu MiB\n", d->index, size >> 20,
-                      d->dsp ? "dmabuf" : "host", d->allocated >> 20);
+                      b->fd >= 0 ? "dmabuf" : "host", d->allocated >> 20);
     }
     *out = b;
     return FLAGOS_CORE_STATUS_SUCCESS;
