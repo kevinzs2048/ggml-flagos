@@ -252,24 +252,15 @@ bool fmh_load() {
            bind_sym(g_fmh.handle, "fmh_launch_program", g_fmh.launch_program);
 }
 
-// fmh_alloc with retries. On 9075 the kernel's FastRPC map of a fresh dmabuf ("failed to map buffer") fails now and then
-// at a server start (seen with W8A16, 1.19 GB rdata); fmh_alloc frees everything of a failed try. 4 tries over 14 s
-// all failed once while a new process 420 s later succeeded, so: up to 7 tries, 2..64 s apart (126 s), each logged.
-int fmh_alloc_retry(int index, size_t bytes, int * fd, void ** base) {
-    int rc = 0;
-    for (int k = 0; k < 7; ++k) {
-        if (k > 0) {
-            GGML_LOG_WARN("FlagOS Hexagon:%d: dmabuf of %zu bytes failed (%d), retry %d in %d s\n", index, bytes, rc, k,
-                          1 << k);
-            sleep(1u << k);
-        }
-        rc = g_fmh.alloc(index, bytes, fd, base);
-        if (rc == 0) {
-            if (k > 0) {
-                GGML_LOG_WARN("FlagOS Hexagon:%d: dmabuf of %zu bytes ok on retry %d\n", index, bytes, k);
-            }
-            return 0;
-        }
+// One dmabuf of the session, no retries (159275d retried 7 times over 126 s and still failed: the failure is not
+// transient). fastrpc maps a session's buffers into a 32-bit IOVA space and places each size-aligned (power of two),
+// so a buffer over 1 GB has a single legal place; the chunked rdata (FLAGOS_HEXAGON_PLACE / _CHUNKS) avoids that.
+int fmh_alloc_once(int index, size_t bytes, int * fd, void ** base) {
+    const int rc = g_fmh.alloc(index, bytes, fd, base);
+    if (rc != 0) {
+        GGML_LOG_ERROR("FlagOS Hexagon:%d: dmabuf of %zu MiB failed (%d)%s\n", index, bytes >> 20, rc,
+                       bytes > (size_t(512) << 20) ? ": a session places buffers size-aligned in a 32-bit address "
+                       "space, one over 1 GB has a single possible place; use FLAGOS_HEXAGON_PLACE=1 (rdata in chunks)" : "");
     }
     return rc;
 }
@@ -412,7 +403,7 @@ enum flagos_core_status rt_buffer_alloc(void * p, void *, size_t size, void ** o
         b->size            = size;
         b->session         = o->index;
         b->shared          = true;
-        const int rc       = fmh_alloc_retry(o->index, size, &b->fd, &b->base);
+        const int rc       = fmh_alloc_once(o->index, size, &b->fd, &b->base);
         if (rc != 0) {
             GGML_LOG_ERROR("FlagOS Hexagon:%d: state buffer of %zu bytes failed (%d)\n", o->index, size, rc);
             delete b;
@@ -428,7 +419,7 @@ enum flagos_core_status rt_buffer_alloc(void * p, void *, size_t size, void ** o
         auto *           b = new hexagon_buffer();
         b->size            = size;
         b->session         = o->index;
-        const int rc       = fmh_alloc_retry(o->index, size, &b->fd, &b->base);
+        const int rc       = fmh_alloc_once(o->index, size, &b->fd, &b->base);
         if (rc != 0) {
             GGML_LOG_ERROR("FlagOS Hexagon:%d: weight chunk of %zu bytes failed (%d)\n", o->index, size, rc);
             delete b;
@@ -459,7 +450,7 @@ enum flagos_core_status rt_buffer_alloc(void * p, void *, size_t size, void ** o
     if (d->dsp) {
         int    fd   = -1;
         void * addr = nullptr;
-        const int rc = fmh_alloc_retry(d->index, size, &fd, &addr);
+        const int rc = fmh_alloc_once(d->index, size, &fd, &addr);
         if (rc != 0) {
             GGML_LOG_ERROR("FlagOS Hexagon:%d: dmabuf allocation of %zu bytes failed (%d)\n", d->index, size, rc);
             delete b;
@@ -1068,7 +1059,7 @@ bool load_part(hexagon_device & d) {
                 continue;  // ggml allocates it (alloc_buffer_n -> rt_place_tensors)
             }
             hexagon_buffer & b = d.chunks[i].buf;
-            if (fmh_alloc_retry(d.index, b.size, &b.fd, &b.base) != 0) {
+            if (fmh_alloc_once(d.index, b.size, &b.fd, &b.base) != 0) {
                 GGML_LOG_WARN("FlagOS Hexagon:%d: rdata chunk %zu (%zu bytes) failed\n", d.index, i, b.size);
                 return false;
             }
@@ -1077,7 +1068,7 @@ bool load_part(hexagon_device & d) {
         GGML_LOG_INFO("FlagOS Hexagon:%d: rdata in %zu chunks (largest %zu MiB)\n", d.index, d.chunks.size(),
                       d.chunks[order.front()].buf.size >> 20);
     } else if (d.dsp) {
-        if (fmh_alloc_retry(d.index, total, &d.rdata.fd, &d.rdata.base) != 0) {
+        if (fmh_alloc_once(d.index, total, &d.rdata.fd, &d.rdata.base) != 0) {
             GGML_LOG_WARN("FlagOS Hexagon:%d: rdata dmabuf of %zu bytes failed\n", d.index, total);
             return false;
         }
@@ -1160,7 +1151,7 @@ void verify_part(hexagon_device & d) {
 bool alloc_buffer(hexagon_device & d, size_t bytes, hexagon_buffer & out) {
     out.size = bytes;
     if (d.dsp) {
-        if (fmh_alloc_retry(d.index, bytes, &out.fd, &out.base) != 0) {
+        if (fmh_alloc_once(d.index, bytes, &out.fd, &out.base) != 0) {
             return false;
         }
     } else if (posix_memalign(&out.base, 4096, bytes) != 0) {
@@ -2120,6 +2111,27 @@ bool hexagon_probe_impl(ggml_backend_reg_t owner_reg) {
             }
             if (env_on("FLAGOS_HEXAGON_EXEC") && !load_programs(d)) {
                 return false;
+            }
+            // The KV layout the programs were built for (<part>/assets/kv_layout.txt: "llama" = FTT_KV_LLAMA_LAYOUT,
+            // absent = FlagMega's paged layout) must be the one the provider assumes: llama.cpp's cache tensors as
+            // the KV (PLACE_KV) read it in llama.cpp's layout, the state views in the paged one. A mismatch reads
+            // and writes the wrong cells without any error, so refuse it.
+            if (!d.programs.empty()) {
+                char   layout[32] = "paged";
+                FILE * lf         = std::fopen((d.part + "/assets/kv_layout.txt").c_str(), "r");
+                if (lf != nullptr) {
+                    if (std::fscanf(lf, "%31s", layout) != 1) {
+                        std::strcpy(layout, "?");
+                    }
+                    std::fclose(lf);
+                }
+                const bool llama_layout = std::strcmp(layout, "llama") == 0;
+                if (llama_layout != g_place_kv || (!llama_layout && std::strcmp(layout, "paged") != 0)) {
+                    GGML_LOG_ERROR("FlagOS Hexagon:%d: %s was built for the %s KV layout but FLAGOS_HEXAGON_PLACE_KV is %s "
+                                   "(llama layout <-> PLACE_KV=1 with PLACE=1)\n", i, d.part.c_str(), layout,
+                                   g_place_kv ? "on" : "off");
+                    return false;
+                }
             }
         }
         flagos_core_device_context & cd = d.core_dev;
