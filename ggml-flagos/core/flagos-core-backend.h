@@ -42,6 +42,16 @@ struct flagos_core_plan_summary {
     bool   has_names      = false;
 };
 
+// Provider-decided placement of the tensors of one ggml alloc_buffer_n call (weights, KV cache): the buffers
+// ("chunks") to allocate and, per tensor, its chunk and byte offset in it. chunk_of[i] < 0 leaves tensor i to core,
+// which packs those after the provider's chunks (split at buffer_max_size). Views and pre-allocated tensors are
+// ignored (core initializes views itself).
+struct flagos_core_placement {
+    std::vector<size_t> chunk_sizes;
+    std::vector<int>    chunk_of;   // per tensor
+    std::vector<size_t> offset_of;  // per tensor, bytes from the chunk base
+};
+
 // Internal C++ runtime vtable connecting shared L0 core/ to a provider adapter inside libggml-flagos.
 // Uses opaque handles (dev, buf, stream, plan) so vendor-specific step/tile types never leak into core/.
 struct flagos_core_runtime_ops {
@@ -70,6 +80,16 @@ struct flagos_core_runtime_ops {
     // Optional layout queries (NULL => plain layout 0 / ggml_nbytes)
     uint32_t (*tensor_layout)(void * p, const ggml_tensor * t)     = nullptr;
     size_t   (*tensor_alloc_size)(void * p, const ggml_tensor * t) = nullptr;
+
+    // Optional buffer limits and placement (NULL => no limit / ggml's packing)
+    // The largest single buffer the device maps (e.g. a 32-bit IOVA context bank); ggml splits allocations under it.
+    size_t                  (*buffer_max_size)(void * p)                                          = nullptr;
+    // UNSUPPORTED => core packs the list itself. Must be pure (also called to size an allocation).
+    enum flagos_core_status (*place_tensors)(void * p, ggml_tensor * const * tensors, int n,
+                                             flagos_core_placement * out)                          = nullptr;
+    // After a placed allocation: the chunks (provider buffers, in placement order) now holding the tensors.
+    enum flagos_core_status (*tensors_placed)(void * p, ggml_tensor * const * tensors, int n,
+                                              void * const * chunks, int n_chunks)                 = nullptr;
 
     // Required stream and opaque-plan graph execution
     enum flagos_core_status (*stream_create)(void * p, void * dev, void ** out)                   = nullptr;
