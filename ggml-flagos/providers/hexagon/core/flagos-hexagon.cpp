@@ -77,8 +77,9 @@ struct fmh_api {
                           double *)                         = nullptr;
 };
 
-// libflagmega_rt.so (FlagMega's runtime C API, flagmega_rt.h): FlagMega's runtime policies, the one implementation
-// FlagMega's own backend runs too. Version 1: the prefill chunk planner.
+// libflagmega_rt.so (FlagMega's runtime C API, flagmega_rt.h): FlagMega's runtime policies and the reader of its
+// ggml export, one implementation that FlagMega's own backend uses too. Version 1: the prefill chunk planner; 2: the
+// KV position fields; 3: the export (manifest) reader, the weight CRC, the library check. These mirror the header.
 struct fmr_prefill_program {
     int    rows;
     double cost;
@@ -88,11 +89,52 @@ struct fmr_chunk {
     int64_t valid;
 };
 constexpr unsigned FMR_PLAN_MEASURED = 1u, FMR_PLAN_PADDING = 2u, FMR_PLAN_LOGITS = 4u;
+struct fmr_manifest;
+struct fmr_manifest_info {
+    const char * target, * kv_layout, * artifact_version, * semantic_hash, * library_name;
+    uint32_t     library_crc;
+    uint64_t     library_bytes, rdata_bytes;
+    int64_t      capacity;
+    int          block_count, n_chunks, n_weights, n_derived, n_programs;
+    const void * init_bin;
+    uint64_t     init_bytes;
+    const void * derived_bin;
+    uint64_t     derived_bytes;
+};
+struct fmr_weight {
+    const char * name;
+    uint64_t     offset, nbytes;
+    uint32_t     crc;
+};
+struct fmr_derived {
+    uint64_t offset, nbytes, blob_offset;
+};
+struct fmr_program {
+    int          id, rows;
+    const char * artifact, * flags;
+    int          n_args;
+};
+struct fmr_arg {
+    const char * name, * kind, * role;
+    uint64_t     nbytes;
+    int64_t      init_offset;
+};
+constexpr int FMR_API = 3;
 struct fmr_api {
     void * handle = nullptr;
     int (*api_version)(void) = nullptr;
     int (*plan_prefill)(int64_t, int64_t, const fmr_prefill_program *, int, double, unsigned, fmr_chunk *, int) = nullptr;
     int (*kv_set_length)(int64_t, int64_t, const int32_t *, int, int32_t *, int64_t *) = nullptr;  // version 2
+    fmr_manifest * (*manifest_open)(const char *, char *, size_t) = nullptr;                           // version 3
+    void (*manifest_close)(fmr_manifest *)                                       = nullptr;
+    void (*manifest_get_info)(const fmr_manifest *, fmr_manifest_info *)         = nullptr;
+    int (*manifest_chunk)(const fmr_manifest *, int, uint64_t *, uint64_t *)     = nullptr;
+    int (*manifest_weight)(const fmr_manifest *, int, fmr_weight *)              = nullptr;
+    int (*manifest_derived)(const fmr_manifest *, int, fmr_derived *)            = nullptr;
+    int (*manifest_program)(const fmr_manifest *, int, fmr_program *)            = nullptr;
+    int (*manifest_arg)(const fmr_manifest *, int, int, fmr_arg *)               = nullptr;
+    uint32_t (*weight_crc)(const void *, uint64_t)                               = nullptr;
+    int (*manifest_check_library)(const fmr_manifest *, const char *, char *, size_t) = nullptr;
 };
 
 struct hexagon_buffer {
@@ -250,55 +292,6 @@ std::string        g_seq_lens, g_slot_mapping, g_block_table;  // the KV state's
 // The last part's logits (its FlagMega program computes the LM head) for the tied LM head's separate graph.
 std::vector<char> g_logits;
 
-uint32_t crc32_update(uint32_t crc, const void * data, size_t n) {  // zlib's CRC-32 (fm_manifest.py uses zlib.crc32)
-    static uint32_t table[256];
-    static bool     init = false;
-    if (!init) {
-        for (uint32_t i = 0; i < 256; ++i) {
-            uint32_t c = i;
-            for (int k = 0; k < 8; ++k) {
-                c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
-            }
-            table[i] = c;
-        }
-        init = true;
-    }
-    const auto * p = static_cast<const uint8_t *>(data);
-    crc            = ~crc;
-    for (size_t i = 0; i < n; ++i) {
-        crc = table[(crc ^ p[i]) & 0xFF] ^ (crc >> 8);
-    }
-    return ~crc;
-}
-
-// A weight's sampled CRC (fm_manifest.py sample_crc): its first and last 4 KiB, then its size as 8 bytes LE.
-uint32_t sample_crc(const char * bytes, size_t n) {
-    const size_t k   = std::min<size_t>(4096, n);
-    uint32_t     crc = crc32_update(0, bytes, k);
-    crc              = crc32_update(crc, bytes + (n - k), k);
-    uint8_t le[8];
-    for (int i = 0; i < 8; ++i) {
-        le[i] = uint8_t(uint64_t(n) >> (8 * i));
-    }
-    return crc32_update(crc, le, 8);
-}
-
-bool file_crc32(const std::string & path, uint32_t * crc, size_t * size) {
-    FILE * f = std::fopen(path.c_str(), "rb");
-    if (f == nullptr) {
-        return false;
-    }
-    std::vector<char> block(size_t(1) << 20);
-    *crc  = 0;
-    *size = 0;
-    for (size_t n; (n = std::fread(block.data(), 1, block.size(), f)) > 0;) {
-        *crc = crc32_update(*crc, block.data(), n);
-        *size += n;
-    }
-    std::fclose(f);
-    return true;
-}
-
 bool env_on(const char * name) {
     const char * v = std::getenv(name);
     return v != nullptr && *v != '\0' && std::strcmp(v, "0") != 0;
@@ -372,14 +365,24 @@ bool fmr_load() {
     }
     if (g_fmr.handle == nullptr || !bind_sym(g_fmr.handle, "fmr_api_version", g_fmr.api_version) ||
         !bind_sym(g_fmr.handle, "fmr_plan_prefill", g_fmr.plan_prefill) ||
-        !bind_sym(g_fmr.handle, "fmr_kv_set_length", g_fmr.kv_set_length)) {
+        !bind_sym(g_fmr.handle, "fmr_kv_set_length", g_fmr.kv_set_length) ||
+        !bind_sym(g_fmr.handle, "fmr_manifest_open", g_fmr.manifest_open) ||
+        !bind_sym(g_fmr.handle, "fmr_manifest_close", g_fmr.manifest_close) ||
+        !bind_sym(g_fmr.handle, "fmr_manifest_get_info", g_fmr.manifest_get_info) ||
+        !bind_sym(g_fmr.handle, "fmr_manifest_chunk", g_fmr.manifest_chunk) ||
+        !bind_sym(g_fmr.handle, "fmr_manifest_weight", g_fmr.manifest_weight) ||
+        !bind_sym(g_fmr.handle, "fmr_manifest_derived", g_fmr.manifest_derived) ||
+        !bind_sym(g_fmr.handle, "fmr_manifest_program", g_fmr.manifest_program) ||
+        !bind_sym(g_fmr.handle, "fmr_manifest_arg", g_fmr.manifest_arg) ||
+        !bind_sym(g_fmr.handle, "fmr_weight_crc", g_fmr.weight_crc) ||
+        !bind_sym(g_fmr.handle, "fmr_manifest_check_library", g_fmr.manifest_check_library)) {
         GGML_LOG_ERROR("FlagOS Hexagon: FlagMega's runtime library (libflagmega_rt.so: FLAGMEGA_RT_LIBRARY, or beside "
                        "the host library) is missing or incomplete: %s\n", dlerror());
         return false;
     }
-    if (g_fmr.api_version() != 2) {
-        GGML_LOG_ERROR("FlagOS Hexagon: libflagmega_rt.so implements runtime API %d, the provider needs 1\n",
-                       g_fmr.api_version());
+    if (g_fmr.api_version() != FMR_API) {
+        GGML_LOG_ERROR("FlagOS Hexagon: libflagmega_rt.so implements runtime API %d, the provider needs %d\n",
+                       g_fmr.api_version(), FMR_API);
         return false;
     }
     return true;
@@ -1076,157 +1079,89 @@ size_t rt_buffer_max_size(void *) {
     return mb << 20;
 }
 
-bool read_file(const std::string & path, std::vector<char> & out) {
-    FILE * f = std::fopen(path.c_str(), "rb");
-    if (f == nullptr) {
-        return false;
-    }
-    std::fseek(f, 0, SEEK_END);
-    out.resize(size_t(std::ftell(f)));
-    std::fseek(f, 0, SEEK_SET);
-    const bool ok = out.empty() || std::fread(out.data(), 1, out.size(), f) == out.size();
-    std::fclose(f);
-    return ok;
-}
-
-// <part>/assets/ggml/manifest.txt (+ init.bin, derived.bin): FlagMega's export of the part for ggml
-// (python -m flagmega.export.ggml_hexagon), the only FlagMega files the provider reads. It gives the rdata layout (its
-// chunks, every GGUF weight's offset with a sampled CRC, the derived constants), the library's programs and their
-// launch arguments, the KV layout, the GGUF's block_count and the library's CRC. Refused here: no manifest, another
-// format version or an unknown record, a KV layout other than llama.cpp's, a library other than the one exported.
-// The weights' bytes are checked once llama.cpp has written them (check_weights).
+// <part>/assets/ggml (manifest.txt, init.bin, derived.bin): FlagMega's export of the part for ggml (python -m
+// flagmega.export.ggml_hexagon), the only FlagMega files the provider reads, through FlagMega's reader
+// (libflagmega_rt, fmr_manifest_*: it refuses a malformed export). It gives the rdata layout (its chunks, every GGUF
+// weight's offset with a sampled CRC, the derived constants), the library's programs and their launch arguments, the
+// KV layout, the GGUF's block_count and the library's identity. Refused here: a target other than hexagon-v73, a KV
+// layout other than llama.cpp's, a library other than the one exported. The weights' bytes are checked once
+// llama.cpp has written them (check_weights).
 bool load_manifest(hexagon_device & d) {
-    const std::string dir = d.part + "/assets/ggml/", path = dir + "manifest.txt";
-    FILE *            f   = std::fopen(path.c_str(), "r");
-    if (f == nullptr) {
-        GGML_LOG_ERROR("FlagOS Hexagon:%d: no %s: export the build with python -m flagmega.export.ggml_hexagon\n",
-                       d.index, path.c_str());
+    const std::string dir = d.part + "/assets/ggml";
+    char              err[512] = "";
+    fmr_manifest *    m        = g_fmr.manifest_open(dir.c_str(), err, sizeof(err));
+    if (m == nullptr) {
+        GGML_LOG_ERROR("FlagOS Hexagon:%d: %s\n", d.index, err);
         return false;
     }
-    int  version = 0;
-    char kv_layout[32] = "?", lib_name[256] = "", target[64] = "?";
-    unsigned lib_crc = 0;
-    unsigned long long lib_size = 0, rdata = 0;
-    std::vector<size_t> cuts;
-    bool ok = std::fscanf(f, "flagmega-ggml-manifest %d", &version) == 1 && version == 2;
-    char key[32], name[512], kind[64], skip[256];
-    while (ok && std::fscanf(f, "%31s", key) == 1) {
-        unsigned long long a = 0, b = 0, c = 0;
-        if (std::strcmp(key, "target") == 0) {
-            ok = std::fscanf(f, "%63s", target) == 1;
-        } else if (std::strcmp(key, "artifact") == 0) {
-            ok = std::fscanf(f, "%255s %255s", skip, skip) == 2;
-        } else if (std::strcmp(key, "kv_layout") == 0) {
-            ok = std::fscanf(f, "%31s", kv_layout) == 1;
-        } else if (std::strcmp(key, "block_count") == 0) {
-            ok = std::fscanf(f, "%d", &d.block_count) == 1;
-        } else if (std::strcmp(key, "library") == 0) {
-            ok = std::fscanf(f, "%x %llu %255s", &lib_crc, &lib_size, lib_name) == 3;
-        } else if (std::strcmp(key, "capacity") == 0) {
-            ok = std::fscanf(f, "%llu", &a) == 1 && a > 0;
-            d.capacity = int64_t(a);
-        } else if (std::strcmp(key, "rdata") == 0) {
-            ok = std::fscanf(f, "%llu", &rdata) == 1;
-        } else if (std::strcmp(key, "chunk") == 0) {
-            // the first chunk is the programs' rdata argument; empty ("chunk 0 0") when a weight starts the image
-            ok = std::fscanf(f, "%llu %llu", &a, &b) == 2 && (b > a || (cuts.empty() && b == 0)) &&
-                 (cuts.empty() ? a == 0 : a == cuts.back());
-            if (ok) {
-                if (cuts.empty()) {
-                    cuts.push_back(0);
-                }
-                cuts.push_back(size_t(b));
-            }
-        } else if (std::strcmp(key, "weight") == 0) {
-            unsigned crc = 0;
-            ok = std::fscanf(f, "%511s %llu %llu %x", name, &a, &b, &crc) == 4;
-            d.slots[name] = { size_t(a), size_t(b), 0 };
-            d.wsig[name]  = { size_t(b), uint32_t(crc) };
-        } else if (std::strcmp(key, "derived") == 0) {
-            ok = std::fscanf(f, "%llu %llu %llu", &a, &b, &c) == 3;
-            d.derived.push_back({ size_t(a), size_t(b), size_t(c) });
-        } else if (std::strcmp(key, "program") == 0) {
-            hexagon_device::manifest_program mp;
-            int rows = 0;
-            ok = std::fscanf(f, "%llu %d %511s", &a, &rows, name) == 3 && a == d.mprograms.size() && rows > 0;
-            mp.id   = unsigned(a);
-            mp.rows = rows;
-            mp.name = name;
-            d.mprograms.push_back(mp);
-        } else if (std::strcmp(key, "flags") == 0) {
-            char list[512];
-            ok = !d.mprograms.empty() && std::fscanf(f, "%511s", list) == 1;
-            for (char * t = std::strtok(list, ","); ok && t != nullptr; t = std::strtok(nullptr, ",")) {
-                if (std::strcmp(t, "-") != 0) {
-                    d.mprograms.back().flags.insert(t);
-                }
-            }
-        } else if (std::strcmp(key, "arg") == 0) {
-            long init_off = -1;
-            char role[128];
-            ok = !d.mprograms.empty() && std::fscanf(f, "%127s %63s %llu %ld %127s", name, kind, &a, &init_off, role) == 5;
-            if (ok) {
-                d.mprograms.back().args.push_back({ name, kind, role, size_t(a), init_off });
-            }
-        } else {
-            ok = false;  // a record this provider does not know: a newer manifest
-        }
-    }
-    std::fclose(f);
-    if (!ok || d.block_count <= 0 || d.capacity <= 0 || rdata == 0 || cuts.empty() || cuts.back() != rdata ||
-        d.mprograms.empty()) {
-        GGML_LOG_ERROR("FlagOS Hexagon:%d: %s: not a valid version-2 FlagMega ggml manifest (version %d, at record "
-                       "'%s')\n", d.index, path.c_str(), version, key);
-        return false;
-    }
-    if (std::strcmp(target, "hexagon-v73") != 0) {
+    struct closer {
+        fmr_manifest * m;
+        ~closer() { g_fmr.manifest_close(m); }
+    } close_at_exit{ m };
+    fmr_manifest_info info;
+    g_fmr.manifest_get_info(m, &info);
+    if (std::strcmp(info.target, "hexagon-v73") != 0) {
         GGML_LOG_ERROR("FlagOS Hexagon:%d: %s targets %s, the provider runs hexagon-v73 programs\n", d.index,
-                       d.part.c_str(), target);
+                       d.part.c_str(), info.target);
         return false;
     }
     // The programs must read the KV in llama.cpp's layout (FTT_KV_LLAMA_LAYOUT): llama.cpp's cache_k/v are the KV. A
     // paged build would read and write the wrong cells without any error.
-    if (std::strcmp(kv_layout, "llama") != 0) {
+    if (std::strcmp(info.kv_layout, "llama") != 0) {
         GGML_LOG_ERROR("FlagOS Hexagon:%d: %s was built for the %s KV layout; llama.cpp's cache_k/v are the KV, so the "
-                       "programs must be built with FTT_KV_LLAMA_LAYOUT\n", d.index, d.part.c_str(), kv_layout);
+                       "programs must be built with FTT_KV_LLAMA_LAYOUT\n", d.index, d.part.c_str(), info.kv_layout);
         return false;
     }
-    uint32_t crc  = 0;
-    size_t   size = 0;
-    if (!file_crc32(d.library, &crc, &size) || crc != lib_crc || size != lib_size) {
-        GGML_LOG_ERROR("FlagOS Hexagon:%d: %s (CRC %08x, %zu bytes) is not the library %s was exported with (%s, CRC "
-                       "%08x, %llu bytes)\n", d.index, d.library.c_str(), crc, size, path.c_str(), lib_name, lib_crc,
-                       lib_size);
+    if (g_fmr.manifest_check_library(m, d.library.c_str(), err, sizeof(err)) != 0) {
+        GGML_LOG_ERROR("FlagOS Hexagon:%d: %s\n", d.index, err);
         return false;
     }
-    if (!read_file(dir + "init.bin", d.init_blob) || !read_file(dir + "derived.bin", d.derived_blob)) {
-        GGML_LOG_ERROR("FlagOS Hexagon:%d: %sinit.bin or derived.bin unreadable\n", d.index, dir.c_str());
-        return false;
+    d.block_count = info.block_count;
+    d.capacity    = info.capacity;
+    for (int i = 0; i < info.n_weights; ++i) {
+        fmr_weight w;
+        g_fmr.manifest_weight(m, i, &w);
+        d.slots[w.name] = { size_t(w.offset), size_t(w.nbytes), 0 };
+        d.wsig[w.name]  = { size_t(w.nbytes), w.crc };
     }
-    for (const auto & e : d.derived) {
-        if (e.blob + e.nbytes > d.derived_blob.size() || e.offset + e.nbytes > rdata) {
-            GGML_LOG_ERROR("FlagOS Hexagon:%d: %s: a derived constant lies outside derived.bin or rdata\n", d.index,
-                           path.c_str());
-            return false;
+    for (int i = 0; i < info.n_derived; ++i) {
+        fmr_derived e;
+        g_fmr.manifest_derived(m, i, &e);
+        d.derived.push_back({ size_t(e.offset), size_t(e.nbytes), size_t(e.blob_offset) });
+    }
+    for (int i = 0; i < info.n_programs; ++i) {
+        fmr_program p;
+        g_fmr.manifest_program(m, i, &p);
+        hexagon_device::manifest_program mp;
+        mp.id   = unsigned(p.id);
+        mp.rows = p.rows;
+        mp.name = p.artifact;
+        for (std::string f = p.flags; !f.empty();) {
+            const size_t cut = f.find(',');
+            mp.flags.insert(f.substr(0, cut));
+            f = cut == std::string::npos ? std::string() : f.substr(cut + 1);
         }
-    }
-    for (const auto & p : d.mprograms) {
-        for (const auto & a : p.args) {
-            if (a.init_off >= 0 && size_t(a.init_off) + a.nbytes > d.init_blob.size()) {
-                GGML_LOG_ERROR("FlagOS Hexagon:%d: %s: initial bytes of %s lie outside init.bin\n", d.index,
-                               path.c_str(), a.name.c_str());
-                return false;
-            }
+        for (int j = 0; j < p.n_args; ++j) {
+            fmr_arg a;
+            g_fmr.manifest_arg(m, i, j, &a);
+            mp.args.push_back({ a.name, a.kind, *a.role != '\0' ? a.role : "-", size_t(a.nbytes), long(a.init_offset) });
         }
+        d.mprograms.push_back(mp);
     }
-    for (size_t i = 0; i + 1 < cuts.size(); ++i) {
+    const char * init = static_cast<const char *>(info.init_bin);
+    const char * der  = static_cast<const char *>(info.derived_bin);
+    d.init_blob.assign(init, init + info.init_bytes);
+    d.derived_blob.assign(der, der + info.derived_bytes);
+    for (int i = 0; i < info.n_chunks; ++i) {
+        uint64_t lo = 0, hi = 0;
+        g_fmr.manifest_chunk(m, i, &lo, &hi);
         hexagon_device::rdata_chunk c;
-        c.lo       = cuts[i];
-        c.hi       = cuts[i + 1];
+        c.lo       = size_t(lo);
+        c.hi       = size_t(hi);
         c.buf.size = c.hi > c.lo ? c.hi - c.lo : 4096;  // an empty head: a page nothing reads
         d.chunks.push_back(c);
     }
-    d.rdata_total = size_t(rdata);
+    d.rdata_total = size_t(info.rdata_bytes);
     return true;
 }
 
@@ -1244,7 +1179,7 @@ bool check_weights(hexagon_device & d) {
             }
             continue;
         }
-        const uint32_t want = d.wsig[kv.first].second, have = sample_crc(b, s.nbytes);
+        const uint32_t want = d.wsig[kv.first].second, have = g_fmr.weight_crc(b, s.nbytes);
         if (have != want && bad++ < 3) {
             GGML_LOG_ERROR("FlagOS Hexagon:%d: weight %s: CRC %08x, the part was built from %08x\n", d.index,
                            kv.first.c_str(), have, want);

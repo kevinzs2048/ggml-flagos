@@ -1,7 +1,7 @@
 # Hexagon provider tools (QCS9075)
 
 Current (FlagMega parts exported with `python -m flagmega.export.ggml_hexagon`, part 0 = the prefix part, runtime C
-API v2 `libflagmega_rt.so`):
+API v3 `libflagmega_rt.so`):
 
 - `run_9075.sh PARTS MODEL PROMPT [N]`: one greedy llama-completion run; prints the output md5 and the speeds.
 - `slot_restore_9075.sh PARTS MODEL PROMPT` (+ `slot_restore.py`): llama-server slot saved, restored into a fresh
