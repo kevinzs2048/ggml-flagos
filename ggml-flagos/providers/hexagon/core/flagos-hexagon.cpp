@@ -195,6 +195,11 @@ const char * const PLACED_STATES[3] = { "paged_state_0", "gdn_state_0", "gdn_sta
 bool state_placed(int k) {
     return k == 0 ? g_place_kv : g_place_gdn;
 }
+// The whole sequence state (KV and GDN) is llama.cpp's tensors: whatever llama.cpp restores is the state, at any
+// position (a session loaded into a fresh process, a checkpoint).
+bool llama_owns_states() {
+    return g_place_kv && g_place_gdn;
+}
 // The last part's logits (its FlagMega program computes the LM head) for the tied LM head's separate graph.
 std::vector<char> g_logits;
 
@@ -362,6 +367,37 @@ struct host_window {
         }
     }
 };
+
+// The layer ranges the parts hold and the --tensor-split that gives llama.cpp the same ranges (layer il goes to the
+// device whose cumulative split share passes il + 0.5; the output layer counts as layer n).
+std::string tensor_split_hint() {
+    std::string ranges, split;
+    std::vector<std::pair<int, int>> r;
+    int n = 0;
+    for (int i = 0; i < g_count; ++i) {
+        int lo = 1 << 30, hi = -1;
+        for (const auto & kv : g_devices[i].slots) {
+            int il = -1;
+            if (std::sscanf(kv.first.c_str(), "blk.%d.", &il) == 1) {
+                lo = std::min(lo, il);
+                hi = std::max(hi, il);
+            }
+        }
+        r.emplace_back(lo, hi);
+        n = std::max(n, hi + 1);
+    }
+    double prev = 0;
+    char   buf[64];
+    for (size_t k = 0; k < r.size(); ++k) {
+        const double b = k + 1 < r.size() ? r[k].second + 0.5 : n + 1;
+        std::snprintf(buf, sizeof(buf), "%s[%d..%d]", k ? " " : "", r[k].first, r[k].second);
+        ranges += buf;
+        std::snprintf(buf, sizeof(buf), "%s%.1f", k ? "," : "", b - prev);
+        split += buf;
+        prev = b;
+    }
+    return "the FlagMega parts hold layers " + ranges + "; run with --tensor-split " + split;
+}
 
 // FLAGOS_HEXAGON_PLACE: the chunks of the last rt_place_tensors, in placement order (device, chunk index). The core
 // allocates them right after placing, in this order; each goes into the session of the part that reads it.
@@ -848,6 +884,13 @@ enum flagos_core_status rt_place_tensors(void * p, ggml_tensor * const * tensors
         }
         const hexagon_device * owner = nullptr;
         const rdata_slot *     s     = slot_of(d, tensors[i], &owner);
+        int                    il    = -1;
+        if (s != nullptr && owner != d && std::sscanf(tensors[i]->name, "blk.%d.", &il) == 1) {
+            // a layer of another part: llama.cpp's layer split does not match the FlagMega build's
+            GGML_LOG_ERROR("FlagOS Hexagon:%d: %s was given to this device but layer %d belongs to FlagMega part %d: %s\n",
+                           d->index, tensors[i]->name, il, owner->index, tensor_split_hint().c_str());
+            return FLAGOS_CORE_STATUS_INVALID_ARGUMENT;
+        }
         if (s == nullptr || owner->chunks.empty()) {
             continue;
         }
@@ -1557,6 +1600,19 @@ enum flagos_core_status fm_replay(hexagon_device & d, const hexagon_plan & plan)
             }
         }
         if (d.dsp && !env_on("FLAGOS_HEXAGON_NO_WARMUP")) {
+            // The warmup launches and resets the states; llama.cpp's own states may already hold a restored session
+            // (state loaded before the first graph), so keep their bytes across it.
+            std::vector<std::pair<const hexagon_buffer *, std::vector<char>>> kept;
+            if (llama_owns_states()) {
+                for (const char * name : PLACED_STATES) {
+                    const hexagon_buffer * b = state_buffer(d, name);
+                    if (b != nullptr && b->base != nullptr) {
+                        host_window w(b, d.index);
+                        kept.emplace_back(b, std::vector<char>(static_cast<char *>(b->base),
+                                                               static_cast<char *>(b->base) + b->size));
+                    }
+                }
+            }
             for (fm_program & prog : d.programs) {
                 const fm_arg & in = prog.args[prog.input];
                 std::memset(in.buf.base, 0, in.nbytes);
@@ -1566,6 +1622,10 @@ enum flagos_core_status fm_replay(hexagon_device & d, const hexagon_plan & plan)
                     }
                     fm_reset(d);
                 }
+            }
+            for (const auto & k : kept) {
+                host_window w(k.first, d.index);
+                std::memcpy(k.first->base, k.second.data(), k.second.size());
             }
             if (g_trace) {
                 std::string costs;
@@ -1581,9 +1641,10 @@ enum flagos_core_status fm_replay(hexagon_device & d, const hexagon_plan & plan)
     if (pos == 0 && d.length != 0) {
         fm_reset(d);  // a new sequence (llama.cpp cleared its memory)
     }
-    if (g_state_views && pos > 0 && pos < d.length) {
+    if (pos > 0 && pos != d.length && ((g_state_views && pos < d.length) || llama_owns_states())) {
         // A rewind: llama.cpp restored its state (now FlagMega's, through the state views) and drops the rest.
-        // The KV cells below pos hold the same prefix; FlagMega's position bookkeeping moves back to pos.
+        // The KV cells below pos hold the same prefix; FlagMega's position bookkeeping moves back to pos. With
+        // llama.cpp owning the whole state, also a jump forward (a session restored into a fresh process).
         for (const char * name : { "paged_state_2", "paged_state_3" }) {  // seq_lens (i32), slot_mapping (i64)
             const hexagon_buffer * b = state_buffer(d, name);
             if (b == nullptr) {
