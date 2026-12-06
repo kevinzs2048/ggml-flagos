@@ -73,6 +73,7 @@ struct fmh_api {
     int (*free)(int, void *)                                = nullptr;
     int (*close)(int)                                       = nullptr;
     int (*set_host_access)(int, void *, int)                = nullptr;
+    int (*import)(int, int, void *, size_t)                 = nullptr;  // map another session's buffer into a session
     int (*launch_program)(int, unsigned, int, const int *, const unsigned long long *, int *, unsigned long long *,
                           double *)                         = nullptr;
 };
@@ -133,6 +134,7 @@ struct fm_program {
     std::vector<fm_arg> args;
     int                 input = -1, result = -1;  // argument indices
     double              cost_ms = 0;  // a warm launch (measured at the warmup), for planning a ubatch's chunks
+    bool                embedding_panels = false;  // honors embedding-panels/v1 (launch flag bit 2)
 };
 
 // A weight of the device's FlagMega part: where its GGUF bytes sit in the part's rdata image.
@@ -174,6 +176,10 @@ struct hexagon_device {
     int64_t                    length = 0;  // tokens the part's state holds
     std::vector<int>           gdn_layers, attn_layers;  // the part's model layers of each kind, in FlagMega order
     bool                       warmed = false;
+    // A weight this part shares with another part (the tied token_embd: this part's embedding, the other's LM head):
+    // one ggml buffer mapped into both sessions; the LM head keeps it in FlagMega's panel layout, so this part's
+    // programs read the panels (launch flag bit 2, embedding-panels/v1) and the other part warms first.
+    bool                       embedding_reader = false;
     // From the manifest: the GGUF weights the part was built from (name -> bytes, sampled CRC-32, checked against the
     // bytes llama.cpp wrote at the first plan), the GGUF's block_count (the default layer split).
     std::map<std::string, std::pair<size_t, uint32_t>> wsig;
@@ -190,6 +196,7 @@ struct hexagon_device {
         int                       rows = 1;
         std::string               name;
         std::vector<manifest_arg> args;
+        std::set<std::string>     flags;  // the launch-flag features it honors (skip-head/v1, valid-rows/v1, ...)
     };
     std::vector<manifest_program> mprograms;  // the library's programs (decode first) and their launch arguments
     std::vector<char>          init_blob;     // assets/ggml/init.bin: initial bytes of states and parameters
@@ -338,6 +345,7 @@ bool fmh_load() {
            bind_sym(g_fmh.handle, "fmh_alloc", g_fmh.alloc) && bind_sym(g_fmh.handle, "fmh_free", g_fmh.free) &&
            bind_sym(g_fmh.handle, "fmh_close", g_fmh.close) &&
            bind_sym(g_fmh.handle, "fmh_set_host_access", g_fmh.set_host_access) &&
+           bind_sym(g_fmh.handle, "fmh_import", g_fmh.import) &&
            bind_sym(g_fmh.handle, "fmh_launch_program", g_fmh.launch_program);
 }
 
@@ -551,6 +559,8 @@ std::string tensor_split_hint() {
 // allocates them right after placing, in this order; each goes into the session of the part that reads it.
 std::vector<std::pair<hexagon_device *, size_t>> g_pending;
 size_t                                           g_pending_next = 0;
+// For a pending chunk holding a weight several parts share: the same chunk of the other parts (mapped too).
+std::map<size_t, std::vector<std::pair<hexagon_device *, size_t>>> g_pending_alias;
 
 enum flagos_core_status rt_buffer_alloc(void * p, void *, size_t size, void ** out) {
     hexagon_device * d = dev_of(p);
@@ -854,7 +864,10 @@ enum flagos_core_status rt_tensor_set(void * p, ggml_tensor * storage, const voi
         auto it = o.slots.find(storage->name);
         if (it != o.slots.end() && &it->second != s && it->second.nbytes == ggml_nbytes(storage) &&
             soff + sz <= it->second.nbytes) {
-            std::memcpy(rdata_at(o, it->second.offset) + soff, data, sz);
+            char * od = rdata_at(o, it->second.offset);
+            if (od != nullptr && od + soff != dst) {  // one buffer for both: written once
+                std::memcpy(od + soff, data, sz);
+            }
             it->second.filled += sz;
         }
     }
@@ -909,6 +922,7 @@ enum flagos_core_status rt_place_tensors(void * p, ggml_tensor * const * tensors
     hexagon_device * d = dev_of(p);
     g_pending.clear();
     g_pending_next = 0;
+    g_pending_alias.clear();
     std::map<std::pair<hexagon_device *, size_t>, int> local;
     out->chunk_of.assign(size_t(n), -1);
     out->offset_of.assign(size_t(n), 0);
@@ -969,6 +983,25 @@ enum flagos_core_status rt_place_tensors(void * p, ggml_tensor * const * tensors
         if (ins.second) {
             g_pending.emplace_back(o, k);
             out->chunk_sizes.push_back(o->chunks[k].hi - o->chunks[k].lo);
+            for (int q = 0; q < g_count; ++q) {  // the other parts built with this weight: the same buffer
+                hexagon_device & od = g_devices[q];
+                auto             os = od.slots.find(tensors[i]->name);
+                if (&od == o || os == od.slots.end()) {
+                    continue;
+                }
+                auto oit = std::upper_bound(od.chunks.begin(), od.chunks.end(), os->second.offset,
+                                            [](size_t x, const hexagon_device::rdata_chunk & c) { return x < c.lo; });
+                const size_t ok_ = size_t(oit - od.chunks.begin()) - 1;
+                const auto & a = o->chunks[k];
+                const auto & b = od.chunks[ok_];
+                if (a.lo != s->offset || a.hi - a.lo != s->nbytes || b.lo != os->second.offset ||
+                    b.hi - b.lo != os->second.nbytes) {
+                    GGML_LOG_ERROR("FlagOS Hexagon:%d: %s, shared by parts %d and %d, is not a chunk of its own in both\n",
+                                   d->index, tensors[i]->name, o->index, od.index);
+                    return FLAGOS_CORE_STATUS_INVALID_ARGUMENT;
+                }
+                g_pending_alias[g_pending.size() - 1].emplace_back(&od, ok_);
+            }
         }
         out->chunk_of[size_t(i)]  = ins.first->second;
         out->offset_of[size_t(i)] = s->offset - o->chunks[k].lo;
@@ -998,6 +1031,17 @@ enum flagos_core_status rt_tensors_placed(void *, ggml_tensor * const *, int, vo
         }
         auto &           c = o.chunks[g_pending[size_t(j)].second];
         c.buf              = *static_cast<const hexagon_buffer *>(chunks[j]);
+        auto al = g_pending_alias.find(size_t(j));
+        if (al != g_pending_alias.end()) {
+            for (const auto & oa : al->second) {  // the same buffer in the other parts' sessions
+                if (oa.first->dsp && g_fmh.import(oa.first->index, c.buf.fd, c.buf.base, c.buf.size) != 0) {
+                    GGML_LOG_ERROR("FlagOS Hexagon:%d: mapping part %d's chunk into session %d failed\n", o.index,
+                                   o.index, oa.first->index);
+                    return FLAGOS_CORE_STATUS_FAILED;
+                }
+                oa.first->chunks[oa.second].buf = c.buf;
+            }
+        }
         for (const auto & e : o.derived) {
             if (e.offset >= c.lo && e.offset < c.hi) {
                 std::memcpy(static_cast<char *>(c.buf.base) + (e.offset - c.lo), o.derived_blob.data() + e.blob, e.nbytes);
@@ -1006,6 +1050,7 @@ enum flagos_core_status rt_tensors_placed(void *, ggml_tensor * const *, int, vo
     }
     g_pending.clear();
     g_pending_next = 0;
+    g_pending_alias.clear();
     return FLAGOS_CORE_STATUS_SUCCESS;
 }
 
@@ -1069,7 +1114,9 @@ bool load_manifest(hexagon_device & d) {
         } else if (std::strcmp(key, "rdata") == 0) {
             ok = std::fscanf(f, "%llu", &rdata) == 1;
         } else if (std::strcmp(key, "chunk") == 0) {
-            ok = std::fscanf(f, "%llu %llu", &a, &b) == 2 && b > a && (cuts.empty() ? a == 0 : a == cuts.back());
+            // the first chunk is the programs' rdata argument; empty ("chunk 0 0") when a weight starts the image
+            ok = std::fscanf(f, "%llu %llu", &a, &b) == 2 && (b > a || (cuts.empty() && b == 0)) &&
+                 (cuts.empty() ? a == 0 : a == cuts.back());
             if (ok) {
                 if (cuts.empty()) {
                     cuts.push_back(0);
@@ -1092,6 +1139,14 @@ bool load_manifest(hexagon_device & d) {
             mp.rows = rows;
             mp.name = name;
             d.mprograms.push_back(mp);
+        } else if (std::strcmp(key, "flags") == 0) {
+            char list[512];
+            ok = !d.mprograms.empty() && std::fscanf(f, "%511s", list) == 1;
+            for (char * t = std::strtok(list, ","); ok && t != nullptr; t = std::strtok(nullptr, ",")) {
+                if (std::strcmp(t, "-") != 0) {
+                    d.mprograms.back().flags.insert(t);
+                }
+            }
         } else if (std::strcmp(key, "arg") == 0) {
             long init_off = -1;
             char role[128];
@@ -1154,7 +1209,7 @@ bool load_manifest(hexagon_device & d) {
         hexagon_device::rdata_chunk c;
         c.lo       = cuts[i];
         c.hi       = cuts[i + 1];
-        c.buf.size = c.hi - c.lo;
+        c.buf.size = c.hi > c.lo ? c.hi - c.lo : 4096;  // an empty head: a page nothing reads
         d.chunks.push_back(c);
     }
     d.rdata_total = size_t(rdata);
@@ -1321,6 +1376,7 @@ bool load_program(hexagon_device & d, const hexagon_device::manifest_program & m
     fm_program prog;
     prog.id   = mp.id;
     prog.rows = mp.rows;
+    prog.embedding_panels = mp.flags.count("embedding-panels/v1") > 0;
     for (const auto & ma : mp.args) {
         fm_arg a;
         a.name     = ma.name;
@@ -1588,6 +1644,9 @@ enum flagos_core_status fm_launch(hexagon_device & d, const fm_program & prog, u
     int                entry = 0;
     unsigned long long dsp_us = 0;
     double             host_us = 0;
+    if (d.embedding_reader) {
+        flags |= 4u;  // embedding-panels/v1: the shared matrix is the other part's LM head panels
+    }
     g_last_launch[0] = d.index;
     g_last_launch[1] = prog.id;
     g_last_launch[2] = flags;
@@ -1740,6 +1799,91 @@ int g_cks = -1;
 long long g_cks_seq = 0;
 FILE * g_cks_file = nullptr;  // FLAGOS_HEXAGON_CHECKSUM_FILE (default /tmp/flagos-cks-<pid>.log): servers drop backend logs
 
+// Warm every program once (as FlagMega's own backend does) before the first real launch: a program's first launch
+// also lays out its weights and is several times slower. Not at load: llama.cpp writes the weights after the provider
+// is probed, and a launch over the still-empty rdata would lay out zeros. A part reading another part's LM head panels
+// (embedding_reader) warms that part first: its first launch is what lays the shared matrix out.
+enum flagos_core_status fm_warm(hexagon_device & d) {
+    if (d.warmed) {
+        return FLAGOS_CORE_STATUS_SUCCESS;
+    }
+    if (d.embedding_reader) {
+        for (int k = 0; k < g_count; ++k) {
+            hexagon_device & o = g_devices[k];
+            if (&o == &d || o.embedding_reader || o.programs.empty() || o.warmed) {
+                continue;
+            }
+            // its weights are checked before its first launch lays them out (its own first plan comes later)
+            if (!o.weights_checked) {
+                if (!check_weights(o)) {
+                    return FLAGOS_CORE_STATUS_FAILED;
+                }
+                o.weights_checked = true;
+            }
+            if (fm_warm(o) != FLAGOS_CORE_STATUS_SUCCESS) {
+                return FLAGOS_CORE_STATUS_FAILED;
+            }
+        }
+    }
+    d.warmed = true;
+    // As FlagMega's own backend does: the weights and the scratch pools are device-only between launches (the
+    // CPU never touches them after llama.cpp wrote the weights), so launches do no cache maintenance over them.
+    // Closing them now also writes the loaded weights back from the CPU caches before the first launch.
+    // FLAGOS_HEXAGON_HOST_POOLS=1 keeps them CPU-open (the earlier behaviour).
+    if (d.dsp && !env_on("FLAGOS_HEXAGON_HOST_POOLS")) {
+        g_fmh.set_host_access(d.index, d.rdata.base, 0);
+        for (size_t i = 1; i < d.chunks.size(); ++i) {  // in the session that allocated it (a shared chunk: another's)
+            const hexagon_buffer & b = d.chunks[i].buf;
+            g_fmh.set_host_access(b.session >= 0 ? b.session : d.index, b.base, 0);
+        }
+        for (const fm_program & prog : d.programs) {
+            for (const fm_arg & a : prog.args) {
+                if (a.kind.rfind("pool.", 0) == 0 && a.kind != "pool.rdata") {
+                    g_fmh.set_host_access(d.index, a.buf.base, 0);
+                }
+            }
+        }
+    }
+    if (d.dsp && !env_on("FLAGOS_HEXAGON_NO_WARMUP")) {
+        // The warmup launches and resets the states; llama.cpp's own states may already hold a restored session
+        // (state loaded before the first graph), so keep their bytes across it.
+        std::vector<std::pair<const hexagon_buffer *, std::vector<char>>> kept;
+        if (g_place) {
+            for (const std::string & placed : g_placed) {
+            const char * name = placed.c_str();
+                const hexagon_buffer * b = state_buffer(d, name);
+                if (b != nullptr && b->base != nullptr) {
+                    host_window w(b, d.index);
+                    kept.emplace_back(b, std::vector<char>(static_cast<char *>(b->base),
+                                                           static_cast<char *>(b->base) + b->size));
+                }
+            }
+        }
+        for (fm_program & prog : d.programs) {
+            const fm_arg & in = prog.args[prog.input];
+            std::memset(in.buf.base, 0, in.nbytes);
+            for (int k = 0; k < 2; ++k) {  // the second launch is the warm cost
+                if (fm_launch(d, prog, 1u, &prog.cost_ms) != FLAGOS_CORE_STATUS_SUCCESS) {  // skip-head
+                    return FLAGOS_CORE_STATUS_FAILED;
+                }
+                fm_reset(d);
+            }
+        }
+        for (const auto & k : kept) {
+            host_window w(k.first, d.index);
+            std::memcpy(k.first->base, k.second.data(), k.second.size());
+        }
+        if (g_trace) {
+            std::string costs;
+            for (const fm_program & prog : d.programs) {
+                costs += std::to_string(prog.rows) + ":" + std::to_string(prog.cost_ms).substr(0, 6) + " ";
+            }
+            GGML_LOG_INFO("FlagOS Hexagon:%d: warm costs (rows:ms) %s\n", d.index, costs.c_str());
+        }
+    }
+    return FLAGOS_CORE_STATUS_SUCCESS;
+}
+
 enum flagos_core_status fm_replay(hexagon_device & d, const hexagon_plan & plan) {
     if (plan.lm_tail) {  // logits of the last output row; earlier rows are not produced by the FlagMega head
         ggml_tensor * o     = plan.output;
@@ -1748,65 +1892,8 @@ enum flagos_core_status fm_replay(hexagon_device & d, const hexagon_plan & plan)
         std::memcpy(static_cast<char *>(o->data) + (o->ne[1] - 1) * o->nb[1], g_logits.data(), bytes);
         return FLAGOS_CORE_STATUS_SUCCESS;
     }
-    // Warm every program once (as FlagMega's own backend does) before the first real launch: a program's first
-    // launch also lays out its weights and is several times slower. Not at load: llama.cpp writes the weights after
-    // the provider is probed, and a launch over the still-empty rdata would lay out zeros.
-    if (!d.warmed) {
-        d.warmed = true;
-        // As FlagMega's own backend does: the weights and the scratch pools are device-only between launches (the
-        // CPU never touches them after llama.cpp wrote the weights), so launches do no cache maintenance over them.
-        // Closing them now also writes the loaded weights back from the CPU caches before the first launch.
-        // FLAGOS_HEXAGON_HOST_POOLS=1 keeps them CPU-open (the earlier behaviour).
-        if (d.dsp && !env_on("FLAGOS_HEXAGON_HOST_POOLS")) {
-            g_fmh.set_host_access(d.index, d.rdata.base, 0);
-            for (size_t i = 1; i < d.chunks.size(); ++i) {
-                g_fmh.set_host_access(d.index, d.chunks[i].buf.base, 0);
-            }
-            for (const fm_program & prog : d.programs) {
-                for (const fm_arg & a : prog.args) {
-                    if (a.kind.rfind("pool.", 0) == 0 && a.kind != "pool.rdata") {
-                        g_fmh.set_host_access(d.index, a.buf.base, 0);
-                    }
-                }
-            }
-        }
-        if (d.dsp && !env_on("FLAGOS_HEXAGON_NO_WARMUP")) {
-            // The warmup launches and resets the states; llama.cpp's own states may already hold a restored session
-            // (state loaded before the first graph), so keep their bytes across it.
-            std::vector<std::pair<const hexagon_buffer *, std::vector<char>>> kept;
-            if (g_place) {
-                for (const std::string & placed : g_placed) {
-                const char * name = placed.c_str();
-                    const hexagon_buffer * b = state_buffer(d, name);
-                    if (b != nullptr && b->base != nullptr) {
-                        host_window w(b, d.index);
-                        kept.emplace_back(b, std::vector<char>(static_cast<char *>(b->base),
-                                                               static_cast<char *>(b->base) + b->size));
-                    }
-                }
-            }
-            for (fm_program & prog : d.programs) {
-                const fm_arg & in = prog.args[prog.input];
-                std::memset(in.buf.base, 0, in.nbytes);
-                for (int k = 0; k < 2; ++k) {  // the second launch is the warm cost
-                    if (fm_launch(d, prog, 1u, &prog.cost_ms) != FLAGOS_CORE_STATUS_SUCCESS) {  // skip-head
-                        return FLAGOS_CORE_STATUS_FAILED;
-                    }
-                    fm_reset(d);
-                }
-            }
-            for (const auto & k : kept) {
-                host_window w(k.first, d.index);
-                std::memcpy(k.first->base, k.second.data(), k.second.size());
-            }
-            if (g_trace) {
-                std::string costs;
-                for (const fm_program & prog : d.programs) {
-                    costs += std::to_string(prog.rows) + ":" + std::to_string(prog.cost_ms).substr(0, 6) + " ";
-                }
-                GGML_LOG_INFO("FlagOS Hexagon:%d: warm costs (rows:ms) %s\n", d.index, costs.c_str());
-            }
-        }
+    if (fm_warm(d) != FLAGOS_CORE_STATUS_SUCCESS) {
+        return FLAGOS_CORE_STATUS_FAILED;
     }
     const int64_t n   = plan.n_tokens;
     const int32_t pos = static_cast<const int32_t *>(plan.pos->data)[0];
@@ -2244,6 +2331,40 @@ enum flagos_core_status rt_replay(void *, void *, void * plan_opaque, size_t fir
                                                                                : FLAGOS_CORE_STATUS_FAILED;
 }
 
+// A weight two parts were built with (Qwen3.5's tied token_embd: part 0's embedding, the last part's LM head) is one
+// ggml tensor in one buffer, mapped into both sessions (rt_tensors_placed). The LM head lays it out in FlagMega's
+// panels in place, which the other session's layout table cannot know: the embedding part must read the panels
+// (its programs honor embedding-panels/v1; launch flag bit 2 then) and the LM head part warms first. Refused: a
+// shared weight neither part reads that way, or the weight in its own chunk of each part (one buffer for both).
+bool resolve_shared_weights() {
+    for (int i = 0; i < g_count; ++i) {
+        hexagon_device & d = g_devices[i];
+        for (const auto & kv : d.slots) {
+            for (int k = 0; k < g_count; ++k) {
+                if (k == i || g_devices[k].slots.count(kv.first) == 0) {
+                    continue;
+                }
+                const bool reads_panels = !d.programs.empty() &&
+                    std::all_of(d.programs.begin(), d.programs.end(), [](const fm_program & p) { return p.embedding_panels; });
+                const bool other_reads  = !g_devices[k].programs.empty() &&
+                    std::all_of(g_devices[k].programs.begin(), g_devices[k].programs.end(),
+                                [](const fm_program & p) { return p.embedding_panels; });
+                if (reads_panels == other_reads) {
+                    GGML_LOG_ERROR("FlagOS Hexagon: %s is in FlagMega parts %d and %d, and %s of them reads it as the "
+                                   "other's panels (embedding-panels/v1): rebuild part 0 with FlagMega's embedding-panels "
+                                   "or with hidden input\n", kv.first.c_str(), i, k, reads_panels ? "both" : "neither");
+                    return false;
+                }
+                d.embedding_reader = d.embedding_reader || reads_panels;
+            }
+        }
+        if (d.embedding_reader) {
+            GGML_LOG_INFO("FlagOS Hexagon:%d: reads a weight shared with another part in that part's panel layout\n", i);
+        }
+    }
+    return true;
+}
+
 bool hexagon_probe_impl(ggml_backend_reg_t owner_reg) {
     std::lock_guard<std::mutex> lock(g_mutex);
     if (g_probed) {
@@ -2386,6 +2507,9 @@ bool hexagon_probe_impl(ggml_backend_reg_t owner_reg) {
         }
     }
     g_count = count;
+    if (!parts.empty() && !resolve_shared_weights()) {
+        return false;
+    }
     GGML_LOG_INFO("FlagOS Hexagon: %d device(s), %s\n", count, dsp ? "cDSP sessions (FlagMega host library)" : "host memory");
     return true;
 }
