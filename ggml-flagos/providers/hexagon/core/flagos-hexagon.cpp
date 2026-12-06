@@ -186,6 +186,7 @@ struct hexagon_device {
     std::map<std::string, std::pair<size_t, uint32_t>> wsig;
     int                        block_count     = 0;
     int64_t                    capacity        = 0;  // the programs' KV capacity: no (padded) chunk passes it
+    int                        kv_blocks       = 0;  // block_table entries (its buffer may be page-rounded)
     bool                       weights_checked = false;
     struct manifest_arg {
         std::string name, kind, role;  // role: a state's <state type>.<field> (FlagMega's), else -
@@ -247,7 +248,6 @@ const char * const PLACED_ROLES[3] = { "paged_attention_kv_cache.kv_caches", "qw
                                        "qwen3_5_gated_delta_net_state.recurrent" };
 std::string        g_placed[3];               // the arguments holding them
 std::string        g_seq_lens, g_slot_mapping, g_block_table;  // the KV state's position fields (fmr_kv_set_length)
-int                g_kv_blocks = 0;                            // block_table entries (its buffer may be page-rounded)
 #define PLACED_STATES_NAME(k) g_placed[k].c_str()
 // The last part's logits (its FlagMega program computes the LM head) for the tied LM head's separate graph.
 std::vector<char> g_logits;
@@ -1486,7 +1486,7 @@ bool load_programs(hexagon_device & d) {
         slot_mapping = a.role == "paged_attention_kv_cache.slot_mapping" ? a.name : slot_mapping;
         if (a.role == "paged_attention_kv_cache.block_table") {
             block_table = a.name;
-            g_kv_blocks = int(a.nbytes / 4);
+            d.kv_blocks = int(a.nbytes / 4);
         }
         if ((a.role == "paged_attention_kv_cache.seq_lens" && a.nbytes != 4) ||
             (a.role == "paged_attention_kv_cache.slot_mapping" && a.nbytes != 8) ||
@@ -1906,7 +1906,7 @@ enum flagos_core_status fm_replay(hexagon_device & d, const hexagon_plan & plan)
                 g_fmh.set_host_access(d.index, b->base, 1);
             }
         }
-        const int n_blocks = g_kv_blocks;
+        const int n_blocks = d.kv_blocks;
         const int rc = g_fmr.kv_set_length(pos, d.capacity / n_blocks, static_cast<const int32_t *>(bt->base), n_blocks,
                                            static_cast<int32_t *>(bl->base), static_cast<int64_t *>(bs->base));
         for (const hexagon_buffer * b : { bl, bs, bt }) {
