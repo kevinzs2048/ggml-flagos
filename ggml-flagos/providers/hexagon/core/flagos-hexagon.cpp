@@ -1,15 +1,14 @@
-// FlagOS Hexagon provider, the core's side (PoC stage A).
+// FlagOS Hexagon provider, the core's side.
 //
-// One ggml device per cDSP session. Buffers are dmabufs from FlagMega's host library (libflagmega_hexagon_host.so,
-// dlopen'd: the only piece that talks FastRPC), CPU-mapped and mapped into the device's session, so the model's
-// weights exist once and are already where a FlagMega program reads them. Stage A runs every planned graph on the
-// CPU backend over that memory: it proves the buffers, the load and the scheduler's split of the model; stage B
-// replaces the replay with the FlagMega program the plan recognizes.
+// One ggml device per cDSP session, each running one FlagMega part. Buffers the DSP reads are dmabufs from
+// FlagMega's host library (libflagmega_hexagon_host.so, dlopen'd: the only piece that talks FastRPC), CPU-mapped and
+// mapped into the device's session, so the model's weights exist once and are already where a FlagMega program reads
+// them. Each planned graph runs as the part's FlagMega programs; a graph they do not cover is refused at plan time.
 //
 // Environment:
 //   FLAGOS_HEXAGON_DISABLE=1        do not register the provider
 //   FLAGOS_HEXAGON_DEVICES=N        number of devices (default 3, the 4B pipeline's sessions)
-//   FLAGOS_HEXAGON_LIBS=a,b,c       one FlagMega program library per device; unset: host memory only (no DSP)
+//   FLAGOS_HEXAGON_LIBS=a,b,c       one FlagMega program library per device (required with PARTS)
 //   FLAGMEGA_HEXAGON_HOST_LIBRARY   path of libflagmega_hexagon_host.so (default: the loader's search path)
 //   FLAGOS_HEXAGON_TRACE=1          print each plan (node count, ops, n_tokens)
 //   FLAGOS_HEXAGON_PARTS=a,b,c      one FlagMega part directory per device (decode-sN; needs LIBS): each part's graph
@@ -232,7 +231,6 @@ int            g_count   = 0;
 fmh_api        g_fmh;
 fmr_api        g_fmr;
 hexagon_device g_devices[HEXAGON_MAX_DEVICES];
-ggml_backend_t g_cpu     = nullptr;  // stage A executor
 bool           g_trace   = false;
 bool           g_verify  = false;
 // FlagMega parts are loaded (FLAGOS_HEXAGON_PARTS): ggml allocates the weights and the sequence state.
@@ -2117,24 +2115,10 @@ enum flagos_core_status rt_stream_synchronize(void *, void *) {
     return FLAGOS_CORE_STATUS_SUCCESS;
 }
 
-// Stage A executor: the CPU backend, created on first use (it is a separate module under GGML_BACKEND_DL and is
-// not registered yet when the core scores and probes this provider).
-ggml_backend_t cpu_backend() {
-    static std::once_flag once;
-    std::call_once(once, [] {
-        ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
-        g_cpu = cpu_dev != nullptr ? ggml_backend_dev_init(cpu_dev, nullptr) : nullptr;
-        if (g_cpu == nullptr) {
-            GGML_LOG_ERROR("FlagOS Hexagon: no CPU backend to execute stage-A plans\n");
-        }
-    });
-    return g_cpu;
-}
-
-// Stage A claims every op the CPU backend runs, so the scheduler hands each device its whole layer range.
-bool rt_supports_op(void *, const ggml_tensor * op) {
-    ggml_backend_t cpu = cpu_backend();
-    return cpu != nullptr && ggml_backend_supports_op(cpu, op);
+// A device claims every op: the scheduler then hands it its whole layer range as one graph, and plan_build refuses
+// (fail-closed) a graph its FlagMega programs do not cover.
+bool rt_supports_op(void * p, const ggml_tensor *) {
+    return !dev_of(p)->programs.empty();
 }
 
 void * rt_plan_create(void *) {
@@ -2189,7 +2173,7 @@ bool rt_plan_build(void * p, void * plan_opaque, ggml_cgraph * g, bool, flagos_c
         d->weights_checked = true;
     }
     plan->fm      = !d->programs.empty() && fm_bind(*d, *plan);
-    if (!d->programs.empty() && !plan->fm) {
+    if (!plan->fm) {
         return false;  // fail-closed: a graph this part's FlagMega programs do not cover
     }
     out->n_steps        = 1;
@@ -2250,12 +2234,7 @@ enum flagos_core_status rt_replay(void *, void *, void * plan_opaque, size_t fir
         }
         return st;
     }
-    ggml_backend_t cpu = cpu_backend();
-    if (cpu == nullptr) {
-        return FLAGOS_CORE_STATUS_FAILED;
-    }
-    return ggml_backend_graph_compute(cpu, plan->graph) == GGML_STATUS_SUCCESS ? FLAGOS_CORE_STATUS_SUCCESS
-                                                                               : FLAGOS_CORE_STATUS_FAILED;
+    return FLAGOS_CORE_STATUS_FAILED;  // plan_build refuses graphs without a FlagMega program
 }
 
 // A weight two parts were built with (Qwen3.5's tied token_embd: part 0's embedding, the last part's LM head) is one
@@ -2319,7 +2298,11 @@ bool hexagon_probe_impl(ggml_backend_reg_t owner_reg) {
     g_verify = env_on("FLAGOS_HEXAGON_VERIFY_RDATA");
     const std::vector<std::string> libs  = split_list(std::getenv("FLAGOS_HEXAGON_LIBS"));
     const std::vector<std::string> parts = split_list(std::getenv("FLAGOS_HEXAGON_PARTS"));
-    if (!parts.empty() && (int) parts.size() != count) {
+    if (parts.empty()) {
+        GGML_LOG_INFO("FlagOS Hexagon: FLAGOS_HEXAGON_PARTS not set: no devices (each device runs a FlagMega part)\n");
+        return false;
+    }
+    if ((int) parts.size() != count) {
         GGML_LOG_WARN("FlagOS Hexagon: FLAGOS_HEXAGON_PARTS lists %zu parts for %d devices\n", parts.size(), count);
         return false;
     }
