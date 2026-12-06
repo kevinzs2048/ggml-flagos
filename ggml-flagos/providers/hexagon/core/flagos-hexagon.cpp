@@ -17,8 +17,11 @@
 //                                   lays it out: every weight at its rdata offset (assets/reloc.txt) in a chunk of
 //                                   assets/chunks.txt (one dmabuf per chunk, passed to the programs as launch
 //                                   arguments), llama.cpp's cache_k/v as the KV in llama.cpp's layout (programs built
-//                                   with FTT_KV_LLAMA_LAYOUT, assets/kv_layout.txt = llama), cache_r/s as the GDN
-//                                   states. Only the derived-constant chunks are the provider's.
+//                                   with FTT_KV_LLAMA_LAYOUT), cache_r/s as the GDN states. Only the derived-constant
+//                                   chunks are the provider's. Each part needs assets/manifest.txt
+//                                   (tools/fm_manifest.py): checked against the library at probe and against the
+//                                   weights llama.cpp loaded at the first plan. Without --tensor-split the reported
+//                                   device memory gives llama.cpp the parts' layer split.
 //   FLAGOS_HEXAGON_VERIFY_RDATA=1   compare the placed rdata with the artifact's rdata.bin at the first plan
 //   FLAGOS_HEXAGON_PREFILL_SIZES    prefill chunk programs in library order (default 320,256,64,32,8,2)
 
@@ -42,6 +45,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <set>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -93,6 +97,7 @@ struct hexagon_plan {
     ggml_tensor * pos    = nullptr;  // inp_pos (I32 [n])
     ggml_tensor * embd   = nullptr;  // token_embd when the graph starts at the token ids (GET_ROWS)
     int64_t       n_tokens = 0;
+    std::vector<const ggml_tensor *> kv_idx;  // the KV write indices (SET_ROWS into cache_k/v): checked per call
 };
 
 // One launch argument of a FlagMega program (assets/abi.txt from fm_abi.py).
@@ -146,6 +151,12 @@ struct hexagon_device {
     int64_t                    length = 0;  // tokens the part's state holds
     std::vector<int>           gdn_layers, attn_layers;  // the part's model layers of each kind, in FlagMega order
     bool                       warmed = false;
+    // assets/manifest.txt (tools/fm_manifest.py): the GGUF weights the part was built from (name -> bytes, sampled
+    // CRC-32), the GGUF's block_count and the KV layout; checked at load (names, sizes, library) and at the first plan
+    // (the bytes llama.cpp wrote).
+    std::map<std::string, std::pair<size_t, uint32_t>> wsig;
+    int                        block_count     = 0;
+    bool                       weights_checked = false;
     flagos_core_device_context core_dev;
 };
 
@@ -190,6 +201,55 @@ const char * const KV_STATE = "paged_state_0";
 const char * const PLACED_STATES[3] = { "paged_state_0", "gdn_state_0", "gdn_state_1" };
 // The last part's logits (its FlagMega program computes the LM head) for the tied LM head's separate graph.
 std::vector<char> g_logits;
+
+uint32_t crc32_update(uint32_t crc, const void * data, size_t n) {  // zlib's CRC-32 (fm_manifest.py uses zlib.crc32)
+    static uint32_t table[256];
+    static bool     init = false;
+    if (!init) {
+        for (uint32_t i = 0; i < 256; ++i) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; ++k) {
+                c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+            }
+            table[i] = c;
+        }
+        init = true;
+    }
+    const auto * p = static_cast<const uint8_t *>(data);
+    crc            = ~crc;
+    for (size_t i = 0; i < n; ++i) {
+        crc = table[(crc ^ p[i]) & 0xFF] ^ (crc >> 8);
+    }
+    return ~crc;
+}
+
+// A weight's sampled CRC (fm_manifest.py sample_crc): its first and last 4 KiB, then its size as 8 bytes LE.
+uint32_t sample_crc(const char * bytes, size_t n) {
+    const size_t k   = std::min<size_t>(4096, n);
+    uint32_t     crc = crc32_update(0, bytes, k);
+    crc              = crc32_update(crc, bytes + (n - k), k);
+    uint8_t le[8];
+    for (int i = 0; i < 8; ++i) {
+        le[i] = uint8_t(uint64_t(n) >> (8 * i));
+    }
+    return crc32_update(crc, le, 8);
+}
+
+bool file_crc32(const std::string & path, uint32_t * crc, size_t * size) {
+    FILE * f = std::fopen(path.c_str(), "rb");
+    if (f == nullptr) {
+        return false;
+    }
+    std::vector<char> block(size_t(1) << 20);
+    *crc  = 0;
+    *size = 0;
+    for (size_t n; (n = std::fread(block.data(), 1, block.size(), f)) > 0;) {
+        *crc = crc32_update(*crc, block.data(), n);
+        *size += n;
+    }
+    std::fclose(f);
+    return true;
+}
 
 bool env_on(const char * name) {
     const char * v = std::getenv(name);
@@ -267,6 +327,33 @@ enum flagos_core_status rt_device_memory(void * p, void *, size_t * free, size_t
     hexagon_device * d = dev_of(p);
     *total             = limit;
     *free              = d->allocated < limit ? limit - d->allocated : 0;
+    // With FlagMega parts, the free memory reported is the layer split instead: without --tensor-split llama.cpp
+    // splits by free memory, layer il (of block_count + 1, the output counted) going to the first device whose
+    // cumulative share exceeds il / (block_count + 1). Shares whose cumulative ends fall 3/4 into a part's last layer
+    // put every part's layers on its own device (scaled to the session limit, the largest share = the limit).
+    if (g_place && g_count > 0) {
+        std::vector<double> cum;
+        const double        a = double(g_devices[0].block_count + 1);
+        for (int i = 0; i < g_count; ++i) {
+            int hi = -1;
+            for (const auto & kv : g_devices[i].slots) {
+                int il = -1;
+                if (std::sscanf(kv.first.c_str(), "blk.%d.", &il) == 1) {
+                    hi = std::max(hi, il);
+                }
+            }
+            cum.push_back(i + 1 == g_count ? 1.0 : (hi + 0.75) / a);
+            if (hi < 0 || g_devices[i].block_count != g_devices[0].block_count || (i > 0 && cum[i] <= cum[i - 1])) {
+                return FLAGOS_CORE_STATUS_SUCCESS;  // not a layer pipeline: report memory
+            }
+        }
+        double top = 0;
+        for (int i = 0; i < g_count; ++i) {
+            top = std::max(top, cum[i] - (i ? cum[i - 1] : 0.0));
+        }
+        const double share = cum[d->index] - (d->index ? cum[d->index - 1] : 0.0);
+        *free              = size_t(double(limit) * share / top);
+    }
     return FLAGOS_CORE_STATUS_SUCCESS;
 }
 
@@ -380,7 +467,8 @@ std::string tensor_split_hint() {
         }
         split += buf;
     }
-    return "the FlagMega parts hold layers " + ranges + "; run with --tensor-split " + split;
+    return "the FlagMega parts hold layers " + ranges + "; run without --tensor-split (the default split is the "
+           "parts') or with --tensor-split " + split;
 }
 
 // FLAGOS_HEXAGON_PLACE: the chunks of the last rt_place_tensors, in placement order (device, chunk index). The core
@@ -567,10 +655,19 @@ const rdata_slot * slot_of(const hexagon_device * d, const ggml_tensor * t, cons
     return nullptr;
 }
 
-// Layout 2: cache_r in FlagMega's conv layout (reads and writes converted, state_xfer); 0: plain bytes at the tensor's
-// own address (placed weights sit at their FlagMega offset, cache_s/k/v have FlagMega's layout).
+// Layout 1: a weight of a FlagMega part (GGUF bytes at its rdata offset until the part's first launch lays it out for
+// the programs in place: reads and writes go through the provider, which refuses them from then on). Layout 2: cache_r
+// in FlagMega's conv layout (reads and writes converted, state_xfer). 0: plain bytes (cache_s/k/v have FlagMega's
+// layout already). A view answers for its storage.
 uint32_t rt_tensor_layout(void * p, const ggml_tensor * t) {
-    return state_tensor(dev_of(p), t) == 1 ? 2u : 0u;
+    while (t->view_src != nullptr) {
+        t = t->view_src;
+    }
+    const hexagon_device * d = dev_of(p);
+    if (state_tensor(d, t) == 1) {
+        return 2u;
+    }
+    return slot_of(d, t) != nullptr ? 1u : 0u;
 }
 
 // A FlagMega state tensor takes the whole per-layer slot of FlagMega's state.
@@ -623,6 +720,19 @@ bool state_xfer(hexagon_device & d, const ggml_tensor * t, size_t soff, size_t s
     return true;
 }
 
+// A weight's GGUF bytes exist only until its part's first launch: the programs then lay the weights out for
+// themselves in place (and the rdata is device-only from then on). Reads or writes after that are refused rather than
+// served from the program's layout.
+bool weight_frozen(hexagon_device * d, const ggml_tensor * storage) {
+    const hexagon_device * owner = nullptr;
+    if (slot_of(d, storage, &owner) == nullptr || owner == nullptr || !owner->warmed) {
+        return false;
+    }
+    GGML_LOG_ERROR("FlagOS Hexagon:%d: %s: FlagMega part %d has laid this weight out for its programs (first launch); "
+                   "its GGUF bytes can no longer be read or written\n", d->index, storage->name, owner->index);
+    return true;
+}
+
 char * tensor_bytes(hexagon_device * d, const ggml_tensor * storage, size_t soff, size_t sz, rdata_slot ** slot_out) {
     const hexagon_device * owner = d;
     rdata_slot * s = const_cast<rdata_slot *>(slot_of(d, storage, &owner));
@@ -644,6 +754,9 @@ enum flagos_core_status rt_tensor_set(void * p, ggml_tensor * storage, const voi
         host_window w(state_buffer(*dev_of(p), PLACED_STATES[k]), dev_of(p)->index);
         std::memcpy(static_cast<char *>(storage->data) + soff, data, sz);
         return FLAGOS_CORE_STATUS_SUCCESS;
+    }
+    if (weight_frozen(dev_of(p), storage)) {
+        return FLAGOS_CORE_STATUS_UNSUPPORTED;
     }
     rdata_slot * s   = nullptr;
     char *       dst = tensor_bytes(dev_of(p), storage, soff, sz, &s);
@@ -680,6 +793,9 @@ enum flagos_core_status rt_tensor_get(void * p, const ggml_tensor * storage, voi
         std::memcpy(data, static_cast<const char *>(storage->data) + soff, sz);
         return FLAGOS_CORE_STATUS_SUCCESS;
     }
+    if (weight_frozen(dev_of(p), storage)) {
+        return FLAGOS_CORE_STATUS_UNSUPPORTED;
+    }
     rdata_slot * s   = nullptr;
     char *       src = tensor_bytes(dev_of(p), storage, soff, sz, &s);
     if (src == nullptr) {
@@ -694,6 +810,9 @@ enum flagos_core_status rt_tensor_fill(void * p, ggml_tensor * storage, uint8_t 
         host_window w(state_buffer(*dev_of(p), PLACED_STATES[k]), dev_of(p)->index);
         std::memset(static_cast<char *>(storage->data) + soff, val, sz);  // a uniform byte: the same in any layout
         return FLAGOS_CORE_STATUS_SUCCESS;
+    }
+    if (weight_frozen(dev_of(p), storage)) {
+        return FLAGOS_CORE_STATUS_UNSUPPORTED;
     }
     rdata_slot * s   = nullptr;
     char *       dst = tensor_bytes(dev_of(p), storage, soff, sz, &s);
@@ -825,6 +944,107 @@ size_t rt_buffer_max_size(void *) {
     return mb << 20;
 }
 
+// <part>/assets/manifest.txt: what binds the part to the GGUF and to the program library (tools/fm_manifest.py writes
+// it from both). Refused here: no manifest, another format version, a KV layout other than llama.cpp's, a library
+// other than the one the manifest was made with, a weight set or size that differs from the part's rdata slots. The
+// weights' bytes are checked once llama.cpp has written them (check_weights).
+bool load_manifest(hexagon_device & d) {
+    const std::string path = d.part + "/assets/manifest.txt";
+    FILE *            f    = std::fopen(path.c_str(), "r");
+    if (f == nullptr) {
+        GGML_LOG_ERROR("FlagOS Hexagon:%d: no %s: write it with tools/fm_manifest.py --gguf <model> --part %s --library "
+                       "%s\n", d.index, path.c_str(), d.part.c_str(), d.library.c_str());
+        return false;
+    }
+    int  version = 0;
+    char kv_layout[32] = "?", lib_name[256] = "";
+    unsigned lib_crc = 0;
+    unsigned long long lib_size = 0;
+    bool ok = std::fscanf(f, "flagmega-hexagon-manifest %d", &version) == 1 && version == 1;
+    char key[32], name[512];
+    while (ok && std::fscanf(f, "%31s", key) == 1) {
+        if (std::strcmp(key, "kv_layout") == 0) {
+            ok = std::fscanf(f, "%31s", kv_layout) == 1;
+        } else if (std::strcmp(key, "block_count") == 0) {
+            ok = std::fscanf(f, "%d", &d.block_count) == 1;
+        } else if (std::strcmp(key, "library") == 0) {
+            ok = std::fscanf(f, "%x %llu %255s", &lib_crc, &lib_size, lib_name) == 3;
+        } else if (std::strcmp(key, "weight") == 0) {
+            unsigned long long n = 0;
+            unsigned           c = 0;
+            ok = std::fscanf(f, "%511s %llu %x", name, &n, &c) == 3;
+            d.wsig[name] = { size_t(n), uint32_t(c) };
+        } else {
+            ok = false;  // a record this provider does not know: a newer manifest
+        }
+    }
+    std::fclose(f);
+    if (!ok || d.block_count <= 0) {
+        GGML_LOG_ERROR("FlagOS Hexagon:%d: %s: not a version-1 FlagMega Hexagon manifest (version %d)\n", d.index,
+                       path.c_str(), version);
+        return false;
+    }
+    // The programs must read the KV in llama.cpp's layout (FTT_KV_LLAMA_LAYOUT): llama.cpp's cache_k/v are the KV. A
+    // paged build would read and write the wrong cells without any error.
+    if (std::strcmp(kv_layout, "llama") != 0) {
+        GGML_LOG_ERROR("FlagOS Hexagon:%d: %s was built for the %s KV layout; llama.cpp's cache_k/v are the KV, so the "
+                       "programs must be built with FTT_KV_LLAMA_LAYOUT\n", d.index, d.part.c_str(), kv_layout);
+        return false;
+    }
+    uint32_t crc  = 0;
+    size_t   size = 0;
+    if (!file_crc32(d.library, &crc, &size) || crc != lib_crc || size != lib_size) {
+        GGML_LOG_ERROR("FlagOS Hexagon:%d: %s (CRC %08x, %zu bytes) is not the library %s was made with (%s, CRC %08x, "
+                       "%llu bytes)\n", d.index, d.library.c_str(), crc, size, path.c_str(), lib_name, lib_crc, lib_size);
+        return false;
+    }
+    size_t bad = 0;
+    for (const auto & kv : d.slots) {
+        auto it = d.wsig.find(kv.first);
+        if (it == d.wsig.end() || it->second.first != kv.second.nbytes) {
+            if (bad++ < 3) {
+                GGML_LOG_ERROR("FlagOS Hexagon:%d: weight %s (%zu bytes in the part) is %s the manifest\n", d.index,
+                               kv.first.c_str(), kv.second.nbytes, it == d.wsig.end() ? "not in" : "another size in");
+            }
+        }
+    }
+    if (bad > 0 || d.wsig.size() != d.slots.size()) {
+        GGML_LOG_ERROR("FlagOS Hexagon:%d: %s lists %zu weights, the part reads %zu (%zu differ): stale manifest\n",
+                       d.index, path.c_str(), d.wsig.size(), d.slots.size(), bad);
+        return false;
+    }
+    return true;
+}
+
+// At the first plan, before any launch lays the weights out: every weight of the part written by llama.cpp, and its
+// bytes those the part was built from (sampled CRC). A GGUF of another model, quantization or revision stops here.
+bool check_weights(hexagon_device & d) {
+    size_t unfilled = 0, bad = 0;
+    for (const auto & kv : d.slots) {
+        const rdata_slot & s = kv.second;
+        const char *       b = rdata_at(d, s.offset);
+        if (s.filled < s.nbytes || b == nullptr) {
+            if (unfilled++ < 3) {
+                GGML_LOG_ERROR("FlagOS Hexagon:%d: weight %s: %zu of %zu bytes written by llama.cpp\n", d.index,
+                               kv.first.c_str(), s.filled, s.nbytes);
+            }
+            continue;
+        }
+        const uint32_t want = d.wsig[kv.first].second, have = sample_crc(b, s.nbytes);
+        if (have != want && bad++ < 3) {
+            GGML_LOG_ERROR("FlagOS Hexagon:%d: weight %s: CRC %08x, the part was built from %08x\n", d.index,
+                           kv.first.c_str(), have, want);
+        }
+    }
+    if (unfilled > 0 || bad > 0) {
+        GGML_LOG_ERROR("FlagOS Hexagon:%d: %zu weights not written, %zu differ: the model llama.cpp loaded is not the one "
+                       "FlagMega part %s was built from\n", d.index, unfilled, bad, d.part.c_str());
+        return false;
+    }
+    GGML_LOG_INFO("FlagOS Hexagon:%d: %zu weights match the manifest\n", d.index, d.slots.size());
+    return true;
+}
+
 bool load_part(hexagon_device & d) {
     const std::string reloc_path = d.part + "/assets/reloc.txt", image_path = d.part + "/assets/rdata.bin";
     FILE * reloc = std::fopen(reloc_path.c_str(), "r");
@@ -846,6 +1066,9 @@ bool load_part(hexagon_device & d) {
         total = std::max(total, size_t(off + n));
     }
     std::fclose(reloc);
+    if (!load_manifest(d)) {
+        return false;
+    }
     for (const auto & kv : d.slots) {  // layer kinds from the part's weights: attn_q -> full attention, ssm_conv1d -> GDN
         int il = -1;
         char kind[64] = {};
@@ -1194,6 +1417,67 @@ bool fm_bind(hexagon_device & d, hexagon_plan & plan) {
         GGML_LOG_WARN("FlagOS Hexagon:%d: graph has no inp_pos or a non-F32 output\n", d.index);
         return false;
     }
+    // llama.cpp's graph and FlagMega's program are two definitions of one model: the graph must read exactly this
+    // part's weights (the same layers, the same tensors), else the program would silently compute something else.
+    // token_embd is left out: the tied embedding / LM head sits on one device for several parts.
+    std::set<std::string> used;
+    for (int i = 0; i < n; ++i) {
+        const ggml_tensor * t = ggml_graph_node(g, i);
+        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            const ggml_tensor * s = t->src[j];
+            while (s != nullptr && s->view_src != nullptr) {
+                s = s->view_src;
+            }
+            if (s != nullptr && s->op == GGML_OP_NONE &&
+                (std::strncmp(s->name, "blk.", 4) == 0 || std::strncmp(s->name, "output", 6) == 0)) {
+                used.insert(s->name);
+            }
+        }
+        if (t->op == GGML_OP_SET_ROWS && t->src[1] != nullptr) {  // a KV write: llama.cpp's cell of each row
+            // ggml_set_rows(a, b, c): src[0] = the rows b, src[1] = the indices c, src[2] = the destination a
+            const ggml_tensor * dst = t->src[2];
+            while (dst != nullptr && dst->view_src != nullptr) {
+                dst = dst->view_src;
+            }
+            if (dst != nullptr && (std::strncmp(dst->name, "cache_k_l", 9) == 0 || std::strncmp(dst->name, "cache_v_l", 9) == 0) &&
+                std::find(plan.kv_idx.begin(), plan.kv_idx.end(), t->src[1]) == plan.kv_idx.end()) {
+                plan.kv_idx.push_back(t->src[1]);
+            }
+        }
+    }
+    std::vector<std::string> missing, extra;
+    for (const auto & kv : d.slots) {
+        if (kv.first != "token_embd.weight" && used.count(kv.first) == 0) {
+            missing.push_back(kv.first);
+        }
+    }
+    // A tensor the graph reads that is not one of the part's raw weights must be one FlagMega consumed in a derived
+    // form (e.g. ssm_a, folded into a compiler-computed constant): a layer of this part. The bytes themselves are
+    // bound by the weights' CRCs.
+    int lo = 1 << 30, hi = -1;
+    for (const auto & kv : d.slots) {
+        int il = -1;
+        if (std::sscanf(kv.first.c_str(), "blk.%d.", &il) == 1) {
+            lo = std::min(lo, il);
+            hi = std::max(hi, il);
+        }
+    }
+    for (const std::string & name : used) {
+        int il = -1;
+        if (d.slots.count(name) == 0 && !(std::sscanf(name.c_str(), "blk.%d.", &il) == 1 && il >= lo && il <= hi)) {
+            extra.push_back(name);
+        }
+    }
+    if (!missing.empty() || !extra.empty()) {
+        GGML_LOG_ERROR("FlagOS Hexagon:%d: the graph's weights are not FlagMega part %s's: %zu of the part's not read "
+                       "(first %s), %zu read from outside the part's layers (first %s)\n", d.index, d.part.c_str(), missing.size(),
+                       missing.empty() ? "-" : missing[0].c_str(), extra.size(), extra.empty() ? "-" : extra[0].c_str());
+        return false;
+    }
+    if (!d.attn_layers.empty() && plan.kv_idx.empty()) {
+        GGML_LOG_ERROR("FlagOS Hexagon:%d: the graph writes no KV cell indices (SET_ROWS into cache_k/v)\n", d.index);
+        return false;
+    }
     return true;
 }
 
@@ -1477,6 +1761,26 @@ enum flagos_core_status fm_replay(hexagon_device & d, const hexagon_plan & plan)
     }
     const int64_t n   = plan.n_tokens;
     const int32_t pos = static_cast<const int32_t *>(plan.pos->data)[0];
+    // llama.cpp owns the sequence; FlagMega keeps no cell map: row i of a call is position pos + i, written to and
+    // attending over KV cells [0, pos + i]. Refuse anything else (a context shift, a hole left by a partial removal,
+    // a second sequence) instead of computing on the wrong cells.
+    for (int64_t i = 0; i < n; ++i) {
+        const int32_t p = static_cast<const int32_t *>(plan.pos->data)[i];
+        int64_t       cell = pos + i;
+        for (const ggml_tensor * idx : plan.kv_idx) {
+            if (idx->type != GGML_TYPE_I64 || idx->ne[0] < n) {
+                cell = -1;
+            } else if (static_cast<const int64_t *>(idx->data)[i] != pos + i) {
+                cell = static_cast<const int64_t *>(idx->data)[i];
+            }
+        }
+        if (p != pos + i || cell != pos + i) {
+            GGML_LOG_ERROR("FlagOS Hexagon:%d: row %lld of the call is position %d in KV cell %lld; FlagMega needs "
+                           "position %lld in cell %lld (one sequence, contiguous from 0: no context shift)\n", d.index,
+                           (long long) i, p, (long long) cell, (long long) (pos + i), (long long) (pos + i));
+            return FLAGOS_CORE_STATUS_FAILED;
+        }
+    }
     if (pos == 0 && d.length != 0) {
         fm_reset(d);  // a new sequence (llama.cpp cleared its memory)
     }
@@ -1815,6 +2119,12 @@ bool rt_plan_build(void * p, void * plan_opaque, ggml_cgraph * g, bool, flagos_c
     plan->graph   = g;
     plan->n_nodes = n;
     plan->device  = d;
+    if (!d->programs.empty() && !d->weights_checked) {
+        if (!check_weights(*d)) {
+            return false;
+        }
+        d->weights_checked = true;
+    }
     plan->fm      = !d->programs.empty() && fm_bind(*d, *plan);
     if (!d->programs.empty() && !plan->fm) {
         return false;  // fail-closed: a graph this part's FlagMega programs do not cover
@@ -1959,26 +2269,6 @@ bool hexagon_probe_impl(ggml_backend_reg_t owner_reg) {
             }
             if (!load_programs(d)) {
                 return false;
-            }
-            // The programs must read the KV in llama.cpp's layout (<part>/assets/kv_layout.txt: "llama" =
-            // FTT_KV_LLAMA_LAYOUT, absent = FlagMega's paged layout): llama.cpp's cache_k/v are the KV. A paged
-            // build would read and write the wrong cells without any error, so refuse it.
-            if (!d.programs.empty()) {
-                char   layout[32] = "paged";
-                FILE * lf         = std::fopen((d.part + "/assets/kv_layout.txt").c_str(), "r");
-                if (lf != nullptr) {
-                    if (std::fscanf(lf, "%31s", layout) != 1) {
-                        std::strcpy(layout, "?");
-                    }
-                    std::fclose(lf);
-                }
-                const bool llama_layout = std::strcmp(layout, "llama") == 0;
-                if (!llama_layout) {
-                    GGML_LOG_ERROR("FlagOS Hexagon:%d: %s was built for the %s KV layout; llama.cpp's cache_k/v are "
-                                   "the KV, so the programs must be built with FTT_KV_LLAMA_LAYOUT (kv_layout.txt = "
-                                   "llama)\n", i, d.part.c_str(), layout);
-                    return false;
-                }
             }
         }
         flagos_core_device_context & cd = d.core_dev;
