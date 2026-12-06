@@ -18,6 +18,8 @@
 //   FLAGOS_HEXAGON_NO_EXEC=1        P2a: plan but do not execute (weights are placeholders for the CPU)
 //   FLAGOS_HEXAGON_EXEC=1           stage B: run each part's graph as its FlagMega program (needs PARTS + LIBS)
 //   FLAGOS_HEXAGON_PREFILL_SIZES    stage B: prefill chunk programs in library order (default 320,256,64,32,8,2)
+//   FLAGOS_HEXAGON_CHUNKS=1         rdata as one dmabuf per layer (head, layers, tail; largest mapped first), each
+//                                   passed to the programs as an extra launch argument (libraries built for it)
 
 #include "flagos-hexagon.h"
 
@@ -122,7 +124,15 @@ struct hexagon_device {
     // layout, in rdata (a dmabuf of the session); llama.cpp's weight tensors get only a placeholder address.
     std::string                part;
     std::map<std::string, rdata_slot> slots;  // GGUF tensor name -> rdata slot
-    hexagon_buffer             rdata;
+    hexagon_buffer             rdata;   // the whole image, or with FLAGOS_HEXAGON_CHUNKS the head chunk only
+    // FLAGOS_HEXAGON_CHUNKS: rdata in pieces cut at layer starts ([0, first layer), one per layer, the tail); a
+    // weight never straddles two. The programs get chunks[1..] as launch arguments after their own.
+    struct rdata_chunk {
+        size_t         lo = 0, hi = 0;
+        hexagon_buffer buf;
+    };
+    std::vector<rdata_chunk>   chunks;
+    size_t                     rdata_total = 0;  // bytes of the whole rdata image
     // stage B: the part's FlagMega programs (decode = program 0, then the prefill chunk programs) and its states,
     // shared by all of them (one sequence)
     std::vector<fm_program>    programs;
@@ -133,6 +143,27 @@ struct hexagon_device {
     bool                       warmed = false;
     flagos_core_device_context core_dev;
 };
+
+// The address of byte `off` of the device's rdata image (whole buffer or the chunk holding it).
+char * rdata_at(const hexagon_device & d, size_t off) {
+    if (d.chunks.empty()) {
+        return static_cast<char *>(d.rdata.base) + off;
+    }
+    auto it = std::upper_bound(d.chunks.begin(), d.chunks.end(), off,
+                               [](size_t o, const hexagon_device::rdata_chunk & c) { return o < c.lo; });
+    --it;
+    return static_cast<char *>(it->buf.base) + (off - it->lo);
+}
+
+// The rdata buffer holding byte `off` (for host-access changes).
+const hexagon_buffer & rdata_buffer_at(const hexagon_device & d, size_t off) {
+    if (d.chunks.empty()) {
+        return d.rdata;
+    }
+    auto it = std::upper_bound(d.chunks.begin(), d.chunks.end(), off,
+                               [](size_t o, const hexagon_device::rdata_chunk & c) { return o < c.lo; });
+    return (--it)->buf;
+}
 
 std::mutex     g_mutex;
 bool           g_probed  = false;
@@ -524,7 +555,7 @@ char * tensor_bytes(hexagon_device * d, const ggml_tensor * storage, size_t soff
         if (soff + sz > s->nbytes) {
             return nullptr;
         }
-        return static_cast<char *>(owner->rdata.base) + s->offset + soff;
+        return rdata_at(*owner, s->offset) + soff;
     }
     return static_cast<char *>(storage->data) + soff;
 }
@@ -553,7 +584,7 @@ enum flagos_core_status rt_tensor_set(void * p, ggml_tensor * storage, const voi
         auto it = o.slots.find(storage->name);
         if (it != o.slots.end() && &it->second != s && it->second.nbytes == ggml_nbytes(storage) &&
             soff + sz <= it->second.nbytes) {
-            std::memcpy(static_cast<char *>(o.rdata.base) + it->second.offset + soff, data, sz);
+            std::memcpy(rdata_at(o, it->second.offset) + soff, data, sz);
             it->second.filled += sz;
         }
     }
@@ -620,9 +651,58 @@ bool load_part(hexagon_device & d) {
     }
     std::sort(d.attn_layers.begin(), d.attn_layers.end());
     std::sort(d.gdn_layers.begin(), d.gdn_layers.end());
-    total        = (total + 4095) & ~size_t(4095);  // FlagMega pads its rdata pool past the last entry
-    d.rdata.size = total;
-    if (d.dsp) {
+    total         = (total + 4095) & ~size_t(4095);  // FlagMega pads its rdata pool past the last entry
+    d.rdata.size  = total;
+    d.rdata_total = total;
+    if (d.dsp && env_on("FLAGOS_HEXAGON_CHUNKS")) {
+        // Cut at layer starts: the same rule as the libraries' sources (chunkgen.py). A >1 GB dmabuf has a single
+        // legal IOVA in a 32-bit context bank (size-aligned allocation, MSI hole at 128 MB); a layer has dozens.
+        std::map<int, std::pair<size_t, size_t>> layers;
+        for (const auto & kv : d.slots) {
+            int il = -1;
+            if (std::sscanf(kv.first.c_str(), "blk.%d.", &il) == 1) {
+                auto & r = layers.emplace(il, std::make_pair(SIZE_MAX, size_t(0))).first->second;
+                r.first  = std::min(r.first, kv.second.offset);
+                r.second = std::max(r.second, kv.second.offset + kv.second.nbytes);
+            }
+        }
+        std::vector<std::pair<size_t, size_t>> spans;
+        for (const auto & kv : layers) {
+            spans.push_back(kv.second);
+        }
+        std::sort(spans.begin(), spans.end());
+        std::vector<size_t> cuts = { 0 };
+        for (const auto & sp : spans) {
+            cuts.push_back(sp.first);
+        }
+        cuts.push_back(spans.back().second);
+        if (total > spans.back().second) {
+            cuts.push_back(total);
+        }
+        for (size_t i = 0; i + 1 < cuts.size(); ++i) {
+            hexagon_device::rdata_chunk c;
+            c.lo = cuts[i];
+            c.hi = cuts[i + 1];
+            c.buf.size = c.hi - c.lo;
+            d.chunks.push_back(c);
+        }
+        std::vector<size_t> order(d.chunks.size());
+        for (size_t i = 0; i < order.size(); ++i) {
+            order[i] = i;
+        }
+        std::stable_sort(order.begin(), order.end(),
+                         [&](size_t a, size_t b) { return d.chunks[a].buf.size > d.chunks[b].buf.size; });
+        for (size_t i : order) {  // largest first: the big tail (tied LM head) takes its aligned IOVA while it is free
+            hexagon_buffer & b = d.chunks[i].buf;
+            if (fmh_alloc_retry(d.index, b.size, &b.fd, &b.base) != 0) {
+                GGML_LOG_WARN("FlagOS Hexagon:%d: rdata chunk %zu (%zu bytes) failed\n", d.index, i, b.size);
+                return false;
+            }
+        }
+        d.rdata = d.chunks.front().buf;
+        GGML_LOG_INFO("FlagOS Hexagon:%d: rdata in %zu chunks (largest %zu MiB)\n", d.index, d.chunks.size(),
+                      d.chunks[order.front()].buf.size >> 20);
+    } else if (d.dsp) {
         if (fmh_alloc_retry(d.index, total, &d.rdata.fd, &d.rdata.base) != 0) {
             GGML_LOG_WARN("FlagOS Hexagon:%d: rdata dmabuf of %zu bytes failed\n", d.index, total);
             return false;
@@ -635,7 +715,7 @@ bool load_part(hexagon_device & d) {
     size_t derived_bytes = 0;
     for (const derived_entry & e : derived) {
         if (image == nullptr || std::fseek(image, long(e.offset), SEEK_SET) != 0 ||
-            std::fread(static_cast<char *>(d.rdata.base) + e.offset, 1, e.nbytes, image) != e.nbytes) {
+            std::fread(rdata_at(d, e.offset), 1, e.nbytes, image) != e.nbytes) {
             GGML_LOG_WARN("FlagOS Hexagon:%d: derived constants unreadable from %s\n", d.index, image_path.c_str());
             if (image != nullptr) {
                 std::fclose(image);
@@ -667,12 +747,18 @@ void verify_part(hexagon_device & d) {
     FILE * image = std::fopen((d.part + "/assets/rdata.bin").c_str(), "rb");
     std::vector<char> chunk(size_t(16) << 20);
     size_t done = 0;
-    while (image != nullptr && done < d.rdata.size) {
-        const size_t n = std::fread(chunk.data(), 1, std::min(chunk.size(), d.rdata.size - done), image);
+    while (image != nullptr && done < d.rdata_total) {
+        size_t span = std::min(chunk.size(), d.rdata_total - done);
+        for (const auto & c : d.chunks) {  // never across a chunk end
+            if (done >= c.lo && done < c.hi) {
+                span = std::min(span, c.hi - done);
+            }
+        }
+        const size_t n = std::fread(chunk.data(), 1, span, image);
         if (n == 0) {
             break;
         }
-        if (std::memcmp(chunk.data(), static_cast<char *>(d.rdata.base) + done, n) != 0) {
+        if (std::memcmp(chunk.data(), rdata_at(d, done), n) != 0) {
             mismatched++;
         }
         done += n;
@@ -682,7 +768,7 @@ void verify_part(hexagon_device & d) {
     }
     GGML_LOG_INFO("FlagOS Hexagon:%d: rdata check: %zu of %zu slots unfilled, %zu of %zu MiB compared, %zu "
                   "16-MiB chunks differ from rdata.bin\n", d.index, unfilled, d.slots.size(), done >> 20,
-                  d.rdata.size >> 20, mismatched);
+                  d.rdata_total >> 20, mismatched);
 }
 
 //
@@ -753,8 +839,9 @@ bool load_program(hexagon_device & d, const std::string & dir, unsigned id, int 
             }
             a.buf = it->second;
         } else if (a.kind == "pool.rdata") {
-            if (a.nbytes > d.rdata.size) {
-                GGML_LOG_WARN("FlagOS Hexagon:%d: %s needs rdata %zu > %zu\n", d.index, dir.c_str(), a.nbytes, d.rdata.size);
+            if (a.nbytes > d.rdata_total) {
+                GGML_LOG_WARN("FlagOS Hexagon:%d: %s needs rdata %zu > %zu\n", d.index, dir.c_str(), a.nbytes,
+                              d.rdata_total);
                 std::fclose(abi);
                 return false;
             }
@@ -888,6 +975,10 @@ enum flagos_core_status fm_launch(hexagon_device & d, const fm_program & prog, u
     std::vector<unsigned long long> offsets;
     for (const fm_arg & a : prog.args) {
         fds.push_back(a.buf.fd);
+        offsets.push_back(0);
+    }
+    for (size_t i = 1; i < d.chunks.size(); ++i) {  // FLAGOS_HEXAGON_CHUNKS: the layer and tail chunks
+        fds.push_back(d.chunks[i].buf.fd);
         offsets.push_back(0);
     }
     int                entry = 0;
@@ -1099,6 +1190,9 @@ enum flagos_core_status fm_replay(hexagon_device & d, const hexagon_plan & plan)
         // FLAGOS_HEXAGON_HOST_POOLS=1 keeps them CPU-open (the earlier behaviour).
         if (d.dsp && !env_on("FLAGOS_HEXAGON_HOST_POOLS")) {
             g_fmh.set_host_access(d.index, d.rdata.base, 0);
+            for (size_t i = 1; i < d.chunks.size(); ++i) {
+                g_fmh.set_host_access(d.index, d.chunks[i].buf.base, 0);
+            }
             for (const fm_program & prog : d.programs) {
                 for (const fm_arg & a : prog.args) {
                     if (a.kind.rfind("pool.", 0) == 0 && a.kind != "pool.rdata") {
@@ -1221,7 +1315,7 @@ enum flagos_core_status fm_replay(hexagon_device & d, const hexagon_plan & plan)
         if (p0.args[p0.input].name == "hidden") {
             const hexagon_device * owner = nullptr;
             const rdata_slot *     es    = slot_of(&d, plan.embd, &owner);
-            embd_base     = es != nullptr ? static_cast<const char *>(owner->rdata.base) + es->offset
+            embd_base     = es != nullptr ? static_cast<const char *>(rdata_at(*owner, es->offset))
                                           : static_cast<const char *>(plan.embd->data);
             if (es != nullptr && owner != &d && owner->dsp && owner->warmed) {
                 const int64_t k = plan.embd->ne[0], rows = plan.embd->ne[1];
@@ -1237,8 +1331,9 @@ enum flagos_core_status fm_replay(hexagon_device & d, const hexagon_plan & plan)
                 static bool invalidated[HEXAGON_MAX_DEVICES] = {};
                 if (!invalidated[owner->index]) {  // the DSP rewrote these bytes: drop the host's cached lines once
                     invalidated[owner->index] = true;
-                    g_fmh.set_host_access(owner->index, owner->rdata.base, 1);
-                    g_fmh.set_host_access(owner->index, owner->rdata.base, 0);
+                    void * eb = rdata_buffer_at(*owner, es->offset).base;
+                    g_fmh.set_host_access(owner->index, eb, 1);
+                    g_fmh.set_host_access(owner->index, eb, 0);
                 }
             }
             embd_to_float = plan.embd->type == GGML_TYPE_F32 ? nullptr : ggml_get_type_traits(plan.embd->type)->to_float;
