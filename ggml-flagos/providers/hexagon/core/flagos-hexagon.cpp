@@ -93,6 +93,7 @@ struct fmr_api {
     void * handle = nullptr;
     int (*api_version)(void) = nullptr;
     int (*plan_prefill)(int64_t, int64_t, const fmr_prefill_program *, int, double, unsigned, fmr_chunk *, int) = nullptr;
+    int (*kv_set_length)(int64_t, int64_t, const int32_t *, int, int32_t *, int64_t *) = nullptr;  // version 2
 };
 
 struct hexagon_buffer {
@@ -245,7 +246,8 @@ bool           g_place   = false;
 const char * const PLACED_ROLES[3] = { "paged_attention_kv_cache.kv_caches", "qwen3_5_gated_delta_net_state.convolution",
                                        "qwen3_5_gated_delta_net_state.recurrent" };
 std::string        g_placed[3];               // the arguments holding them
-std::string        g_seq_lens, g_slot_mapping;  // the KV state's position fields (int32 seq_lens, int64 slot_mapping)
+std::string        g_seq_lens, g_slot_mapping, g_block_table;  // the KV state's position fields (fmr_kv_set_length)
+int                g_kv_blocks = 0;                            // block_table entries (its buffer may be page-rounded)
 #define PLACED_STATES_NAME(k) g_placed[k].c_str()
 // The last part's logits (its FlagMega program computes the LM head) for the tied LM head's separate graph.
 std::vector<char> g_logits;
@@ -371,12 +373,13 @@ bool fmr_load() {
         }
     }
     if (g_fmr.handle == nullptr || !bind_sym(g_fmr.handle, "fmr_api_version", g_fmr.api_version) ||
-        !bind_sym(g_fmr.handle, "fmr_plan_prefill", g_fmr.plan_prefill)) {
+        !bind_sym(g_fmr.handle, "fmr_plan_prefill", g_fmr.plan_prefill) ||
+        !bind_sym(g_fmr.handle, "fmr_kv_set_length", g_fmr.kv_set_length)) {
         GGML_LOG_ERROR("FlagOS Hexagon: FlagMega's runtime library (libflagmega_rt.so: FLAGMEGA_RT_LIBRARY, or beside "
                        "the host library) is missing or incomplete: %s\n", dlerror());
         return false;
     }
-    if (g_fmr.api_version() != 1) {
+    if (g_fmr.api_version() != 2) {
         GGML_LOG_ERROR("FlagOS Hexagon: libflagmega_rt.so implements runtime API %d, the provider needs 1\n",
                        g_fmr.api_version());
         return false;
@@ -1473,7 +1476,7 @@ bool load_programs(hexagon_device & d) {
         return false;
     }
     // The states llama.cpp's tensors are (cache_k/v, cache_r, cache_s) and the KV position fields, by FlagMega's roles.
-    std::string placed[3], seq_lens, slot_mapping;
+    std::string placed[3], seq_lens, slot_mapping, block_table;
     for (const auto & a : d.mprograms.front().args) {
         for (int k = 0; k < 3; ++k) {
             if (a.role == PLACED_ROLES[k]) {
@@ -1482,6 +1485,17 @@ bool load_programs(hexagon_device & d) {
         }
         seq_lens     = a.role == "paged_attention_kv_cache.seq_lens" ? a.name : seq_lens;
         slot_mapping = a.role == "paged_attention_kv_cache.slot_mapping" ? a.name : slot_mapping;
+        if (a.role == "paged_attention_kv_cache.block_table") {
+            block_table = a.name;
+            g_kv_blocks = int(a.nbytes / 4);
+        }
+        if ((a.role == "paged_attention_kv_cache.seq_lens" && a.nbytes != 4) ||
+            (a.role == "paged_attention_kv_cache.slot_mapping" && a.nbytes != 8) ||
+            (a.role == "paged_attention_kv_cache.block_table" && (a.nbytes == 0 || a.nbytes % 4 != 0))) {
+            GGML_LOG_ERROR("FlagOS Hexagon:%d: KV field %s is %zu bytes: not one sequence\n", d.index, a.role.c_str(),
+                           a.nbytes);
+            return false;
+        }
     }
     for (int k = 0; k < 3; ++k) {
         if (placed[k].empty() || (!g_placed[k].empty() && g_placed[k] != placed[k])) {
@@ -1491,12 +1505,13 @@ bool load_programs(hexagon_device & d) {
         }
         g_placed[k] = placed[k];
     }
-    if (seq_lens.empty() || slot_mapping.empty()) {
-        GGML_LOG_ERROR("FlagOS Hexagon:%d: the KV state has no seq_lens / slot_mapping field\n", d.index);
+    if (seq_lens.empty() || slot_mapping.empty() || block_table.empty()) {
+        GGML_LOG_ERROR("FlagOS Hexagon:%d: the KV state has no seq_lens / slot_mapping / block_table field\n", d.index);
         return false;
     }
     g_seq_lens     = seq_lens;
     g_slot_mapping = slot_mapping;
+    g_block_table  = block_table;
     for (const auto & mp : d.mprograms) {
         if (!load_program(d, mp)) {
             return false;
@@ -1923,22 +1938,30 @@ enum flagos_core_status fm_replay(hexagon_device & d, const hexagon_plan & plan)
     if (pos > 0 && pos != d.length) {
         // llama.cpp restored its state (which is FlagMega's: a rewind, or a jump forward when a saved session is
         // loaded into a fresh process); FlagMega's position bookkeeping moves to pos.
-        for (const char * name : { g_seq_lens.c_str(), g_slot_mapping.c_str() }) {  // int32 seq_lens, int64 slot_mapping
-            const hexagon_buffer * b = state_buffer(d, name);
-            if (b == nullptr) {
-                continue;
-            }
+        // The fields' meaning is FlagMega's (libflagmega_rt fmr_kv_set_length): seq_lens, the next token's slot.
+        const hexagon_buffer * bl = state_buffer(d, g_seq_lens.c_str());
+        const hexagon_buffer * bs = state_buffer(d, g_slot_mapping.c_str());
+        const hexagon_buffer * bt = state_buffer(d, g_block_table.c_str());
+        if (bl == nullptr || bs == nullptr || bt == nullptr) {
+            GGML_LOG_ERROR("FlagOS Hexagon:%d: no KV position fields\n", d.index);
+            return FLAGOS_CORE_STATUS_FAILED;
+        }
+        for (const hexagon_buffer * b : { bl, bs, bt }) {
             if (d.dsp) {
                 g_fmh.set_host_access(d.index, b->base, 1);
             }
-            if (name == g_seq_lens) {
-                *static_cast<int32_t *>(b->base) = pos;
-            } else {
-                *static_cast<int64_t *>(b->base) = pos;
-            }
+        }
+        const int n_blocks = g_kv_blocks;
+        const int rc = g_fmr.kv_set_length(pos, d.capacity / n_blocks, static_cast<const int32_t *>(bt->base), n_blocks,
+                                           static_cast<int32_t *>(bl->base), static_cast<int64_t *>(bs->base));
+        for (const hexagon_buffer * b : { bl, bs, bt }) {
             if (d.dsp) {
                 g_fmh.set_host_access(d.index, b->base, 0);
             }
+        }
+        if (rc != 0) {
+            GGML_LOG_ERROR("FlagOS Hexagon:%d: no KV position %d in this part's cache\n", d.index, pos);
+            return FLAGOS_CORE_STATUS_FAILED;
         }
         if (g_trace) {
             GGML_LOG_INFO("FlagOS Hexagon:%d: rewind %lld -> %d\n", d.index, (long long) d.length, pos);
