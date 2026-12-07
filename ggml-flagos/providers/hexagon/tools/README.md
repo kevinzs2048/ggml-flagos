@@ -22,9 +22,12 @@ bytes it is; the export takes the names from there (and checks the GGUF's SHA-25
 Older builds (index v3) are named by matching bytes. Constants the compiler computed (also norm weights it folds) are
 `derived`: written from derived.bin, never read from llama.cpp's tensors.
 
-Chunks: the rdata chunk list is compiled into the library by chunkgen; put chunkgen's `chunks-s<i>.txt` beside the
-library as `chunks.txt` (`LIBDIR/prefill320-s<i>/chunks.txt`). Without it the export recomputes the list from the
-weights' names, which only matches if they are named as chunkgen named them.
+Chunks: the rdata chunk list is compiled into the library by chunkgen, together with a table of it
+(`flagmega_rdata_chunk_table`). The export takes the chunks from that table, and FlagMega's runtime library check
+(the provider calls it when it loads a part) refuses a manifest whose chunks differ from the library's. For a library
+built before the table: put chunkgen's `chunks-s<i>.txt` beside it as `chunks.txt` (`LIBDIR/prefill320-s<i>/`), or
+add the table to its chunked sources (`chunkgen.py table CHUNKS SRC...`) and rebuild; without either the export
+recomputes the list from the weights' names, which only matches if they are named as chunkgen named them.
 
 Other SoCs: the scripts take the cDSP library directory from `DSP_DIR` (default QCS9075's SA8775P path); the provider
 reports `FLAGOS_HEXAGON_SESSION_MB` (default 3500, the v73 32-bit session space) as each device's memory, and its
