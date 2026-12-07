@@ -75,6 +75,10 @@ struct fmh_api {
     int (*import)(int, int, void *, size_t)                 = nullptr;  // map another session's buffer into a session
     int (*launch_program)(int, unsigned, int, const int *, const unsigned long long *, int *, unsigned long long *,
                           double *)                         = nullptr;
+    // Optional (FLAGOS_HEXAGON_KERNEL_PROFILE): a one-segment chained launch whose reply carries the library's
+    // kernel profile table (FTT_KERNEL_PROFILE builds).
+    int (*launch_chain_reply)(int, int, const unsigned *, const int *, const int *, const unsigned long long *, int *,
+                              unsigned long long *, double *, unsigned char *, int) = nullptr;
 };
 
 // libflagmega_rt.so (FlagMega's runtime C API, flagmega_rt.h): FlagMega's runtime policies and the reader of its
@@ -366,7 +370,9 @@ bool fmh_load() {
            bind_sym(g_fmh.handle, "fmh_close", g_fmh.close) &&
            bind_sym(g_fmh.handle, "fmh_set_host_access", g_fmh.set_host_access) &&
            bind_sym(g_fmh.handle, "fmh_import", g_fmh.import) &&
-           bind_sym(g_fmh.handle, "fmh_launch_program", g_fmh.launch_program);
+           bind_sym(g_fmh.handle, "fmh_launch_program", g_fmh.launch_program) &&
+           (g_fmh.launch_chain_reply = reinterpret_cast<decltype(g_fmh.launch_chain_reply)>(
+                dlsym(g_fmh.handle, "fmh_launch_chain_reply")), true);
 }
 
 // FLAGMEGA_RT_LIBRARY, else libflagmega_rt.so beside the FlagMega host library, else the loader's search path.
@@ -1663,6 +1669,33 @@ bool fm_bind(hexagon_device & d, hexagon_plan & plan) {
 // device, program id, flags (valid rows), KV position, launches so far.
 volatile long long g_last_launch[5] = { -1, -1, -1, -1, 0 };
 
+// FLAGOS_HEXAGON_KERNEL_PROFILE=1 with a kernel-profiling library (FTT_KERNEL_PROFILE): per part, the summed table
+// of the decode (1-row) and the prefill launches (u64 microseconds at [i], calls at [512 + i]), printed at exit.
+constexpr int KPROF_WORDS = 1024;
+struct kernel_profile {
+    std::vector<unsigned long long> sum[HEXAGON_MAX_DEVICES][2];
+    unsigned long long              launches[HEXAGON_MAX_DEVICES][2] = {};
+    unsigned long long              dsp_us[HEXAGON_MAX_DEVICES][2]   = {};
+    ~kernel_profile() {
+        for (int d = 0; d < HEXAGON_MAX_DEVICES; ++d) {
+            for (int k = 0; k < 2; ++k) {
+                if (sum[d][k].empty() || launches[d][k] == 0) {
+                    continue;
+                }
+                std::fprintf(stderr, "flagos-kprof part %d %s launches %llu dsp_us %llu\n", d, k ? "prefill" : "decode",
+                             launches[d][k], dsp_us[d][k]);
+                for (int i = 0; i < KPROF_WORDS / 2; ++i) {
+                    if (sum[d][k][size_t(i) + KPROF_WORDS / 2] != 0) {
+                        std::fprintf(stderr, "flagos-kprof part %d %s id %d us %llu calls %llu\n", d,
+                                     k ? "prefill" : "decode", i, sum[d][k][size_t(i)], sum[d][k][size_t(i) + KPROF_WORDS / 2]);
+                    }
+                }
+            }
+        }
+    }
+};
+kernel_profile g_kprof;
+
 enum flagos_core_status fm_launch(hexagon_device & d, const fm_program & prog, unsigned flags, double * ms = nullptr) {
     std::vector<int>                fds;
     std::vector<unsigned long long> offsets;
@@ -1696,8 +1729,28 @@ enum flagos_core_status fm_launch(hexagon_device & d, const fm_program & prog, u
     g_last_launch[3] = d.length;
     g_last_launch[4] = g_last_launch[4] + 1;
     const auto t_call = std::chrono::steady_clock::now();
-    const int rc = g_fmh.launch_program(d.index, prog.id | (flags << 16), int(fds.size()), fds.data(), offsets.data(),
-                                        &entry, &dsp_us, &host_us);
+    static const bool kprof = env_on("FLAGOS_HEXAGON_KERNEL_PROFILE") && g_fmh.launch_chain_reply != nullptr;
+    int rc = 0;
+    if (kprof) {
+        std::vector<unsigned char> reply(16 + KPROF_WORDS * 8);
+        const unsigned word  = prog.id | (flags << 16);
+        const int      count = int(fds.size());
+        rc = g_fmh.launch_chain_reply(d.index, 1, &word, &count, fds.data(), offsets.data(), &entry, &dsp_us, &host_us,
+                                      reply.data(), int(reply.size()));
+        const int k = prog.rows > 1 ? 1 : 0;
+        auto &    s = g_kprof.sum[d.index][k];
+        s.resize(KPROF_WORDS);
+        for (int i = 0; i < KPROF_WORDS; ++i) {
+            unsigned long long v = 0;
+            std::memcpy(&v, reply.data() + 16 + 8 * i, 8);
+            s[size_t(i)] += v;
+        }
+        g_kprof.launches[d.index][k] += 1;
+        g_kprof.dsp_us[d.index][k] += dsp_us;
+    } else {
+        rc = g_fmh.launch_program(d.index, prog.id | (flags << 16), int(fds.size()), fds.data(), offsets.data(),
+                                  &entry, &dsp_us, &host_us);
+    }
     const double call_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_call).count();
     if (rc != 0 || entry != 0) {
         GGML_LOG_ERROR("FlagOS Hexagon:%d: program %u launch failed (rc %d, entry %d)\n", d.index, prog.id, rc, entry);
