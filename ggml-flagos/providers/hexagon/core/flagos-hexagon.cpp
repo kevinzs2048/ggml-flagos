@@ -595,7 +595,9 @@ std::map<size_t, std::vector<std::pair<hexagon_device *, size_t>>> g_pending_ali
 
 enum flagos_core_status rt_buffer_alloc(void * p, void *, size_t size, void ** out) {
     hexagon_device * d = dev_of(p);
-    if (g_pending_next < g_pending.size() && g_pending[g_pending_next].second >= SIZE_MAX - 2) {  // a state
+    if (g_pending_next < g_pending.size() && g_pending[g_pending_next].second >= SIZE_MAX - 2 &&
+        state_buffer(*g_pending[g_pending_next].first, PLACED_STATES_NAME(SIZE_MAX - g_pending[g_pending_next].second))->size ==
+            size) {  // a state
         hexagon_device * o = g_pending[g_pending_next++].first;
         auto *           b = new hexagon_buffer();
         b->size            = size;
@@ -964,9 +966,15 @@ enum flagos_core_status rt_tensor_fill(void * p, ggml_tensor * storage, uint8_t 
 // holds may be read by another part: the tied token_embd). Other tensors are left to core.
 enum flagos_core_status rt_place_tensors(void * p, ggml_tensor * const * tensors, int n, flagos_core_placement * out) {
     hexagon_device * d = dev_of(p);
-    g_pending.clear();
-    g_pending_next = 0;
-    g_pending_alias.clear();
+    // A placement for an allocation replaces any earlier one; a sizing call (get_alloc_size_n) leaves no state: the
+    // chunks to allocate are published only when core allocates them next (out->for_allocation), and only on success.
+    if (out->for_allocation) {
+        g_pending.clear();
+        g_pending_next = 0;
+        g_pending_alias.clear();
+    }
+    std::vector<std::pair<hexagon_device *, size_t>>                   pending;
+    std::map<size_t, std::vector<std::pair<hexagon_device *, size_t>>> pending_alias;
     std::map<std::pair<hexagon_device *, size_t>, int> local;
     out->chunk_of.assign(size_t(n), -1);
     out->offset_of.assign(size_t(n), 0);
@@ -981,8 +989,8 @@ enum flagos_core_status rt_place_tensors(void * p, ggml_tensor * const * tensors
                 return FLAGOS_CORE_STATUS_FAILED;
             }
             if (state_chunk[sk] < 0) {
-                state_chunk[sk] = int(g_pending.size());
-                g_pending.emplace_back(d, SIZE_MAX - size_t(sk));
+                state_chunk[sk] = int(pending.size());
+                pending.emplace_back(d, SIZE_MAX - size_t(sk));
                 out->chunk_sizes.push_back(b->size);
             }
             out->chunk_of[size_t(i)]  = state_chunk[sk];
@@ -1023,9 +1031,9 @@ enum flagos_core_status rt_place_tensors(void * p, ggml_tensor * const * tensors
             GGML_LOG_ERROR("FlagOS Hexagon:%d: rdata chunk %zu of part %d is placed already\n", d->index, k, o->index);
             return FLAGOS_CORE_STATUS_FAILED;
         }
-        auto ins = local.emplace(std::make_pair(o, k), int(g_pending.size()));
+        auto ins = local.emplace(std::make_pair(o, k), int(pending.size()));
         if (ins.second) {
-            g_pending.emplace_back(o, k);
+            pending.emplace_back(o, k);
             out->chunk_sizes.push_back(o->chunks[k].hi - o->chunks[k].lo);
             for (int q = 0; q < g_count; ++q) {  // the other parts built with this weight: the same buffer
                 hexagon_device & od = g_devices[q];
@@ -1044,18 +1052,30 @@ enum flagos_core_status rt_place_tensors(void * p, ggml_tensor * const * tensors
                                    d->index, tensors[i]->name, o->index, od.index);
                     return FLAGOS_CORE_STATUS_INVALID_ARGUMENT;
                 }
-                g_pending_alias[g_pending.size() - 1].emplace_back(&od, ok_);
+                pending_alias[pending.size() - 1].emplace_back(&od, ok_);
             }
         }
         out->chunk_of[size_t(i)]  = ins.first->second;
         out->offset_of[size_t(i)] = s->offset - o->chunks[k].lo;
     }
-    return out->chunk_sizes.empty() ? FLAGOS_CORE_STATUS_UNSUPPORTED : FLAGOS_CORE_STATUS_SUCCESS;
+    if (out->chunk_sizes.empty()) {
+        return FLAGOS_CORE_STATUS_UNSUPPORTED;
+    }
+    if (out->for_allocation) {
+        g_pending       = std::move(pending);
+        g_pending_alias = std::move(pending_alias);
+    }
+    return FLAGOS_CORE_STATUS_SUCCESS;
 }
 
 // The placed chunks now exist: record them in their parts and write the derived constants they hold.
 enum flagos_core_status rt_tensors_placed(void *, ggml_tensor * const *, int, void * const * chunks, int n_chunks) {
-    if (size_t(n_chunks) != g_pending.size()) {
+    if (size_t(n_chunks) != g_pending.size() || g_pending_next != g_pending.size()) {
+        GGML_LOG_ERROR("FlagOS Hexagon: %d placed chunks, %zu pending, %zu of them allocated\n", n_chunks,
+                       g_pending.size(), g_pending_next);
+        g_pending.clear();
+        g_pending_next = 0;
+        g_pending_alias.clear();
         return FLAGOS_CORE_STATUS_INVALID_ARGUMENT;
     }
     for (int j = 0; j < n_chunks; ++j) {
@@ -1521,6 +1541,11 @@ bool fm_bind(hexagon_device & d, hexagon_plan & plan) {
     // Qwen3.5 ties its LM head to token_embd: when that tensor sits on this device, llama.cpp schedules the head
     // here as a graph of its own; the last part's FlagMega program already computed these logits.
     if (n == 1 && first->op == GGML_OP_MUL_MAT && std::strcmp(first->name, "result_output") == 0) {
+        if (plan.output->ne[1] > 1) {  // FlagMega's head computes the last row only
+            GGML_LOG_ERROR("FlagOS Hexagon:%d: logits wanted for %lld rows; FlagMega computes the last row's only\n",
+                           d.index, (long long) plan.output->ne[1]);
+            return false;
+        }
         plan.lm_tail = true;
         return true;
     }
@@ -1612,6 +1637,24 @@ bool fm_bind(hexagon_device & d, hexagon_plan & plan) {
     if (!d.attn_layers.empty() && plan.kv_idx.empty()) {
         GGML_LOG_ERROR("FlagOS Hexagon:%d: the graph writes no KV cell indices (SET_ROWS into cache_k/v)\n", d.index);
         return false;
+    }
+    // What the programs return must be what the graph's output holds: hidden rows of its row size (copied out row by
+    // row), or the logits (the head's graph: result_output, at most its last row; or the head on token_embd's device).
+    for (const fm_program & prog : d.programs) {
+        const fm_arg & res = prog.args[prog.result];
+        if (res.name == "logits") {
+            if (std::strcmp(plan.output->name, "result_output") == 0 && plan.output->ne[1] > 1) {
+                GGML_LOG_ERROR("FlagOS Hexagon:%d: logits wanted for %lld rows; FlagMega computes the last row's only\n",
+                               d.index, (long long) plan.output->ne[1]);
+                return false;
+            }
+        } else if (res.nbytes != size_t(prog.rows) * size_t(plan.output->nb[1]) ||
+                   std::strcmp(plan.output->name, "result_output") == 0) {
+            GGML_LOG_ERROR("FlagOS Hexagon:%d: program %u returns %s (%zu bytes for %d rows), the graph ends in %s (%zu "
+                           "bytes per row)\n", d.index, prog.id, res.name.c_str(), res.nbytes, prog.rows,
+                           plan.output->name, size_t(plan.output->nb[1]));
+            return false;
+        }
     }
     return true;
 }
@@ -1807,15 +1850,25 @@ enum flagos_core_status fm_warm(hexagon_device & d) {
                 }
             }
         }
+        bool warm_ok = true;
         for (fm_program & prog : d.programs) {
             const fm_arg & in = prog.args[prog.input];
             std::memset(in.buf.base, 0, in.nbytes);
-            for (int k = 0; k < 2; ++k) {  // the second launch is the warm cost
-                if (fm_launch(d, prog, 1u, &prog.cost_ms) != FLAGOS_CORE_STATUS_SUCCESS) {  // skip-head
-                    return FLAGOS_CORE_STATUS_FAILED;
-                }
+            for (int k = 0; k < 2 && warm_ok; ++k) {  // the second launch is the warm cost
+                warm_ok = fm_launch(d, prog, 1u, &prog.cost_ms) == FLAGOS_CORE_STATUS_SUCCESS;  // skip-head
                 fm_reset(d);
             }
+            if (!warm_ok) {
+                break;
+            }
+        }
+        if (!warm_ok) {  // llama.cpp's states back as they were; the part stays unwarmed (a retry warms again)
+            for (const auto & k : kept) {
+                host_window w(k.first, d.index);
+                std::memcpy(k.first->base, k.second.data(), k.second.size());
+            }
+            d.warmed = false;
+            return FLAGOS_CORE_STATUS_FAILED;
         }
         for (const auto & k : kept) {
             host_window w(k.first, d.index);
@@ -1835,6 +1888,9 @@ enum flagos_core_status fm_warm(hexagon_device & d) {
 enum flagos_core_status fm_replay(hexagon_device & d, const hexagon_plan & plan) {
     if (plan.lm_tail) {  // logits of the last output row; earlier rows are not produced by the FlagMega head
         ggml_tensor * o     = plan.output;
+        if (o->ne[1] == 0) {
+            return FLAGOS_CORE_STATUS_SUCCESS;
+        }
         const size_t  bytes = std::min(g_logits.size(), size_t(o->ne[0]) * sizeof(float));
         std::memset(o->data, 0, ggml_nbytes(o));
         std::memcpy(static_cast<char *>(o->data) + (o->ne[1] - 1) * o->nb[1], g_logits.data(), bytes);
@@ -2042,6 +2098,11 @@ enum flagos_core_status fm_replay(hexagon_device & d, const hexagon_plan & plan)
         }
         done += take;
         d.length += take;
+    }
+    if (done != n) {  // the planner could not place all rows (past the programs' KV capacity): no partial result
+        GGML_LOG_ERROR("FlagOS Hexagon:%d: %lld of %lld rows planned at KV position %d (capacity %lld)\n", d.index,
+                       (long long) done, (long long) n, pos, (long long) d.capacity);
+        return FLAGOS_CORE_STATUS_FAILED;
     }
     // Debug (FLAGOS_HEXAGON_DUMP_STATE=<prefix>): the part's states after the first multi-token call, for comparing
     // their layout with llama.cpp's cache_r/cache_s/cache_k/cache_v.

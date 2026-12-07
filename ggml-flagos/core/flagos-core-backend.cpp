@@ -394,9 +394,10 @@ void core_pack(ggml_backend_buffer_type_t buft, ggml_tensor * const * tensors, i
 // The whole plan of an alloc_buffer_n call: the provider's chunks (checked: in bounds, aligned, no overlap) then
 // core-packed chunks for the rest. False on an invalid placement.
 bool core_plan_n(ggml_backend_buffer_type_t buft, ggml_tensor * const * tensors, int n,
-                 std::vector<core_chunk_plan> & plan, size_t & n_provider) {
+                 std::vector<core_chunk_plan> & plan, size_t & n_provider, bool for_allocation) {
     auto *                  dev = static_cast<flagos_core_device_context *>(buft->context);
     flagos_core_placement   pl;
+    pl.for_allocation = for_allocation;
     enum flagos_core_status st  = dev->ops.place_tensors != nullptr ?
                                       dev->ops.place_tensors(dev->provider_ctx, tensors, n, &pl) :
                                       FLAGOS_CORE_STATUS_UNSUPPORTED;
@@ -453,7 +454,7 @@ ggml_backend_buffer_t core_buffer_type_alloc_n(ggml_backend_buffer_type_t buft, 
     auto *                       dev = static_cast<flagos_core_device_context *>(buft->context);
     std::vector<core_chunk_plan> plan;
     size_t                       n_provider = 0;
-    if (!core_plan_n(buft, tensors, n, plan, n_provider)) {
+    if (!core_plan_n(buft, tensors, n, plan, n_provider, true)) {
         return nullptr;
     }
     std::vector<ggml_backend_buffer_t> buffers;
@@ -516,7 +517,7 @@ ggml_backend_buffer_t core_buffer_type_alloc_n(ggml_backend_buffer_type_t buft, 
 size_t core_buffer_type_alloc_size_n(ggml_backend_buffer_type_t buft, ggml_tensor ** tensors, int n) {
     std::vector<core_chunk_plan> plan;
     size_t                       n_provider = 0, total = 0;
-    if (core_plan_n(buft, tensors, n, plan, n_provider)) {
+    if (core_plan_n(buft, tensors, n, plan, n_provider, false)) {
         for (const core_chunk_plan & cp : plan) {
             total += cp.size;
         }

@@ -50,6 +50,9 @@ struct flagos_core_placement {
     std::vector<size_t> chunk_sizes;
     std::vector<int>    chunk_of;   // per tensor
     std::vector<size_t> offset_of;  // per tensor, bytes from the chunk base
+    // Set by core for alloc_buffer_n: the chunks are allocated next (buffer_alloc, in order), then tensors_placed.
+    // False for get_alloc_size_n (sizing only): the provider must not expect those allocations.
+    bool                for_allocation = false;
 };
 
 // Internal C++ runtime vtable connecting shared L0 core/ to a provider adapter inside libggml-flagos.
