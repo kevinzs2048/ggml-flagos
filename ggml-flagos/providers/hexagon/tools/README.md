@@ -17,6 +17,15 @@ each file replaced by rename, so a hard-linked copy of a build (cp -al) can be r
 `--kv-layout llama` is needed for a part compiled with paged KV blocks whose sources were rewritten for llama.cpp's KV
 layout (the 9075 prefix builds' parts 1 and 2); a part with one KV block of the whole context is llama's by default.
 
+Weights: a build packed from FlagMega's GGUFCheckpoint (rdata index v5) declares, per weight, the GGUF tensor whose
+bytes it is; the export takes the names from there (and checks the GGUF's SHA-256 against the one FlagMega recorded).
+Older builds (index v3) are named by matching bytes. Constants the compiler computed (also norm weights it folds) are
+`derived`: written from derived.bin, never read from llama.cpp's tensors.
+
+Chunks: the rdata chunk list is compiled into the library by chunkgen; put chunkgen's `chunks-s<i>.txt` beside the
+library as `chunks.txt` (`LIBDIR/prefill320-s<i>/chunks.txt`). Without it the export recomputes the list from the
+weights' names, which only matches if they are named as chunkgen named them.
+
 Other SoCs: the scripts take the cDSP library directory from `DSP_DIR` (default QCS9075's SA8775P path); the provider
 reports `FLAGOS_HEXAGON_SESSION_MB` (default 3500, the v73 32-bit session space) as each device's memory, and its
 device identity carries the kernel's SoC id (`/sys/devices/soc0/soc_id`).
