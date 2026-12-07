@@ -7,7 +7,8 @@ B=$1 M=$2 PROMPT=$3; HERE=$(cd "$(dirname "$0")" && pwd)
 W=${W:-/mnt/nvme/qwen3-work}; T=${T:-$W/tut/transport}; BIN=${BIN:-$W/poc/ggml-kv/build/bin}; GAP=${GAP:-90}
 export FLAGMEGA_HEXAGON_HOST_LIBRARY=${FLAGMEGA_HEXAGON_HOST_LIBRARY:-$T/libflagmega_hexagon_host.so}
 export FLAGMEGA_RT_LIBRARY=${FLAGMEGA_RT_LIBRARY:?set FLAGMEGA_RT_LIBRARY (libflagmega_rt.so, API 3)}
-export ADSP_LIBRARY_PATH="$T;/usr/lib/rfsa/adsp;/usr/share/qcom/sa8775p/Qualcomm/SA8775P-RIDE/dsp/cdsp"
+DSP_DIR=${DSP_DIR:-/usr/share/qcom/sa8775p/Qualcomm/SA8775P-RIDE/dsp/cdsp}  # the SoC's cDSP libraries (this is QCS9075's)
+export ADSP_LIBRARY_PATH="$T;/usr/lib/rfsa/adsp;$DSP_DIR"
 export GGML_BACKEND_PATH=$BIN/libggml-flagos.so
 n=$(ls -d $B/decode-s* | wc -l); libs=; parts=
 for ((i = 0; i < n; i++)); do

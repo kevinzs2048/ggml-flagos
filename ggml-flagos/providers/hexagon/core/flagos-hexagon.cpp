@@ -55,7 +55,7 @@
 namespace {
 
 constexpr uint64_t HEXAGON_PROVIDER_ID      = 0x48455841474f4e31ull;  // "HEXAGON1"
-constexpr uint64_t HEXAGON_UUID_HI          = 0x51435339303735ull;    // "QCS9075"
+constexpr uint64_t HEXAGON_UUID_TAG         = 0x4851ull << 48;        // "HQ"; the SoC id goes in the low bits
 constexpr uint64_t HEXAGON_MEMORY_DOMAIN_ID = 0x4c50444452ull;        // one LPDDR pool
 constexpr size_t   HEXAGON_ALIGNMENT        = 128;                    // HVX vector
 constexpr int      HEXAGON_MAX_DEVICES      = 4;
@@ -297,6 +297,33 @@ bool env_on(const char * name) {
     return v != nullptr && *v != '\0' && std::strcmp(v, "0") != 0;
 }
 
+// The device identity's high word: a tag plus the SoC id the kernel reports (/sys/devices/soc0/soc_id, e.g. 676 on
+// QCS9075), 0 if it cannot be read.
+uint64_t uuid_hi() {
+    static const uint64_t value = [] {
+        unsigned long id = 0;
+        if (FILE * f = std::fopen("/sys/devices/soc0/soc_id", "r")) {
+            if (std::fscanf(f, "%lu", &id) != 1) {
+                id = 0;
+            }
+            std::fclose(f);
+        }
+        return HEXAGON_UUID_TAG | (uint64_t(id) & 0xffffffffull);
+    }();
+    return value;
+}
+
+// What one DSP session can map: its addresses are 32-bit (v73), and what is left after the DSP's own image is ~3.5 GB.
+// FLAGOS_HEXAGON_SESSION_MB overrides it for a target with another limit.
+size_t session_limit() {
+    static const size_t value = [] {
+        const char * e = std::getenv("FLAGOS_HEXAGON_SESSION_MB");
+        const long   mb = e != nullptr ? std::atol(e) : 0;
+        return size_t(mb > 0 ? mb : 3500) << 20;
+    }();
+    return value;
+}
+
 std::vector<std::string> split_list(const char * text) {
     std::vector<std::string> out;
     if (text == nullptr) {
@@ -410,8 +437,8 @@ hexagon_device * dev_of(void * p) {
 //
 
 enum flagos_core_status rt_device_memory(void * p, void *, size_t * free, size_t * total) {
-    // One session maps at most ~3.5 GB (32-bit DSP addresses); report that so llama.cpp's fit logic sees the limit.
-    const size_t limit = size_t(3500) << 20;
+    // Report the session limit (session_limit) so llama.cpp's fit logic sees it.
+    const size_t limit = session_limit();
     hexagon_device * d = dev_of(p);
     *total             = limit;
     *free              = d->allocated < limit ? limit - d->allocated : 0;
@@ -2377,7 +2404,7 @@ bool hexagon_device_identity(size_t index, flagos_device_identity * identity) {
     if (identity == nullptr || index >= size_t(HEXAGON_MAX_DEVICES)) {
         return false;
     }
-    *identity = { HEXAGON_PROVIDER_ID, HEXAGON_UUID_HI, uint64_t(index) + 1, HEXAGON_MEMORY_DOMAIN_ID, uint32_t(index) };
+    *identity = { HEXAGON_PROVIDER_ID, uuid_hi(), uint64_t(index) + 1, HEXAGON_MEMORY_DOMAIN_ID, uint32_t(index) };
     return true;
 }
 

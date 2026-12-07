@@ -17,6 +17,10 @@ each file replaced by rename, so a hard-linked copy of a build (cp -al) can be r
 `--kv-layout llama` is needed for a part compiled with paged KV blocks whose sources were rewritten for llama.cpp's KV
 layout (the 9075 prefix builds' parts 1 and 2); a part with one KV block of the whole context is llama's by default.
 
+Other SoCs: the scripts take the cDSP library directory from `DSP_DIR` (default QCS9075's SA8775P path); the provider
+reports `FLAGOS_HEXAGON_SESSION_MB` (default 3500, the v73 32-bit session space) as each device's memory, and its
+device identity carries the kernel's SoC id (`/sys/devices/soc0/soc_id`).
+
 Reference outputs (Qwen3.5-4B, 64 greedy tokens, poc prompts): 4K 75539b03 (Q4_K_M and Q8_0), 16K 287538e1 (Q4_K_M),
 1c2cecf3 (Q8_0); slot turn 2 5314d390.
 

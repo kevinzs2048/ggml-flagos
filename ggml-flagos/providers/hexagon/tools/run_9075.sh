@@ -3,14 +3,16 @@
 #   run_9075.sh PARTS_DIR MODEL.gguf PROMPT_FILE [N_PREDICT]
 # PARTS_DIR: a FlagMega build exported for ggml (python -m flagmega.export.ggml_hexagon): <dir>/decode-s<i>, the
 # library in <dir>/prefill320-s<i>/libflagmega_programs.so. Part 0 must be the prefix part (its own embedding).
-# Env: W (work root), FLAGMEGA_HEXAGON_HOST_LIBRARY / FLAGMEGA_RT_LIBRARY (FlagMega's host transport and runtime C
-# API v3), BIN (llama.cpp bin dir with libggml-flagos.so). No --tensor-split: the provider reports the parts' split.
+# Env: W (work root), DSP_DIR (the SoC's cDSP libraries), FLAGMEGA_HEXAGON_HOST_LIBRARY / FLAGMEGA_RT_LIBRARY
+# (FlagMega's host transport and runtime C API v3), BIN (llama.cpp bin dir with libggml-flagos.so). No --tensor-split:
+# the provider reports the parts' split.
 set -euo pipefail
 B=$1 M=$2 PROMPT=$3 N=${4:-64}
 W=${W:-/mnt/nvme/qwen3-work}; T=${T:-$W/tut/transport}; BIN=${BIN:-$W/poc/ggml-kv/build/bin}
 export FLAGMEGA_HEXAGON_HOST_LIBRARY=${FLAGMEGA_HEXAGON_HOST_LIBRARY:-$T/libflagmega_hexagon_host.so}
 export FLAGMEGA_RT_LIBRARY=${FLAGMEGA_RT_LIBRARY:?set FLAGMEGA_RT_LIBRARY (libflagmega_rt.so, API 3)}
-export ADSP_LIBRARY_PATH="$T;/usr/lib/rfsa/adsp;/usr/share/qcom/sa8775p/Qualcomm/SA8775P-RIDE/dsp/cdsp"
+DSP_DIR=${DSP_DIR:-/usr/share/qcom/sa8775p/Qualcomm/SA8775P-RIDE/dsp/cdsp}  # the SoC's cDSP libraries (this is QCS9075's)
+export ADSP_LIBRARY_PATH="$T;/usr/lib/rfsa/adsp;$DSP_DIR"
 export GGML_BACKEND_PATH=$BIN/libggml-flagos.so
 n=$(ls -d $B/decode-s* | wc -l); libs=; parts=
 for ((i = 0; i < n; i++)); do
