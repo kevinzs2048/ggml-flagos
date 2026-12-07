@@ -1593,9 +1593,13 @@ bool fm_bind(hexagon_device & d, hexagon_plan & plan) {
             hi = std::max(hi, il);
         }
     }
+    // The last part computes the LM head: output_norm may be consumed in a derived form there (a FlagMega build
+    // packed with source ranges declares only the GGUF tensors it keeps raw, rdata index v5).
+    const bool head = d.index == g_count - 1;
     for (const std::string & name : used) {
         int il = -1;
-        if (d.slots.count(name) == 0 && !(std::sscanf(name.c_str(), "blk.%d.", &il) == 1 && il >= lo && il <= hi)) {
+        if (d.slots.count(name) == 0 && !(std::sscanf(name.c_str(), "blk.%d.", &il) == 1 && il >= lo && il <= hi) &&
+            !(head && name == "output_norm.weight")) {
             extra.push_back(name);
         }
     }
