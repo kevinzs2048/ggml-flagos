@@ -161,6 +161,7 @@ struct hexagon_plan {
     ggml_tensor * input  = nullptr;  // token ids (I32 [n]) of the first part, else the hidden rows (F32 [hidden, n])
     ggml_tensor * output = nullptr;  // the part's last node: hidden rows, or the logits of the output rows
     ggml_tensor * pos    = nullptr;  // inp_pos (I32 [n])
+    ggml_tensor * out_ids = nullptr;  // out_ids (I32 [n_outputs]): the call's rows whose logits llama.cpp wants
     ggml_tensor * embd   = nullptr;  // token_embd when the graph starts at the token ids (GET_ROWS)
     int64_t       n_tokens = 0;
     std::vector<const ggml_tensor *> kv_idx;  // the KV write indices (SET_ROWS into cache_k/v): checked per call
@@ -293,8 +294,28 @@ const char * const PLACED_ROLES[3] = { "paged_attention_kv_cache.kv_caches", "qw
 std::string        g_placed[3];               // the arguments holding them
 std::string        g_seq_lens, g_slot_mapping, g_block_table;  // the KV state's position fields (fmr_kv_set_length)
 #define PLACED_STATES_NAME(k) g_placed[k].c_str()
-// The last part's logits (its FlagMega program computes the LM head) for the tied LM head's separate graph.
+// The last part's logits (its FlagMega program computes the LM head) for the tied LM head's separate graph: the
+// logits of llama.cpp's output rows of the last call, in output order (g_logits_rows rows of g_logits_row_bytes).
 std::vector<char> g_logits;
+int64_t           g_logits_rows = 0;
+size_t            g_logits_row_bytes = 0;
+
+// A program's logits rows: 1 (the head reads the chunk's last valid row: a decode program or a last_logits prefill
+// chunk) or all its rows (a prefill chunk built with --all-logits, for llama-perplexity); 0 when it returns no logits.
+// One row's size is the smallest logits result of the part (its decode program's).
+int64_t logits_rows(const std::vector<fm_program> & programs, const fm_program & prog) {
+    const fm_arg & res = prog.args[prog.result];
+    if (res.name != "logits") {
+        return 0;
+    }
+    size_t row = res.nbytes;
+    for (const fm_program & q : programs) {
+        if (q.args[q.result].name == "logits") {
+            row = std::min(row, q.args[q.result].nbytes);
+        }
+    }
+    return prog.rows > 1 && res.nbytes == size_t(prog.rows) * row ? prog.rows : 1;
+}
 
 bool env_on(const char * name) {
     const char * v = std::getenv(name);
@@ -1547,14 +1568,11 @@ bool fm_bind(hexagon_device & d, hexagon_plan & plan) {
     // Qwen3.5 ties its LM head to token_embd: when that tensor sits on this device, llama.cpp schedules the head
     // here as a graph of its own; the last part's FlagMega program already computed these logits.
     if (n == 1 && first->op == GGML_OP_MUL_MAT && std::strcmp(first->name, "result_output") == 0) {
-        if (plan.output->ne[1] > 1) {  // FlagMega's head computes the last row only
-            GGML_LOG_ERROR("FlagOS Hexagon:%d: logits wanted for %lld rows; FlagMega computes the last row's only\n",
-                           d.index, (long long) plan.output->ne[1]);
-            return false;
-        }
+        // The rows are the last part's (its bind refuses output rows its programs cannot produce); replay checks them.
         plan.lm_tail = true;
         return true;
     }
+    plan.out_ids = find_leaf(g, "out_ids");
     if (first->op == GGML_OP_GET_ROWS && first->src[1] != nullptr && first->src[1]->type == GGML_TYPE_I32) {
         plan.input    = first->src[1];
         plan.embd     = first->src[0];
@@ -1649,9 +1667,11 @@ bool fm_bind(hexagon_device & d, hexagon_plan & plan) {
     for (const fm_program & prog : d.programs) {
         const fm_arg & res = prog.args[prog.result];
         if (res.name == "logits") {
-            if (std::strcmp(plan.output->name, "result_output") == 0 && plan.output->ne[1] > 1) {
-                GGML_LOG_ERROR("FlagOS Hexagon:%d: logits wanted for %lld rows; FlagMega computes the last row's only\n",
-                               d.index, (long long) plan.output->ne[1]);
+            // More than one output row needs every prefill chunk to return all its rows' logits (--all-logits).
+            if (plan.output->ne[1] > 1 && prog.rows > 1 && logits_rows(d.programs, prog) == 1) {
+                GGML_LOG_ERROR("FlagOS Hexagon:%d: logits wanted for %lld rows; program %u computes its last row's only "
+                               "(build with --all-logits for llama-perplexity)\n", d.index,
+                               (long long) plan.output->ne[1], prog.id);
                 return false;
             }
         } else if (res.nbytes != size_t(prog.rows) * size_t(plan.output->nb[1]) ||
@@ -1944,9 +1964,16 @@ enum flagos_core_status fm_replay(hexagon_device & d, const hexagon_plan & plan)
         if (o->ne[1] == 0) {
             return FLAGOS_CORE_STATUS_SUCCESS;
         }
-        const size_t  bytes = std::min(g_logits.size(), size_t(o->ne[0]) * sizeof(float));
+        if (g_logits_rows != o->ne[1]) {
+            GGML_LOG_ERROR("FlagOS Hexagon:%d: logits wanted for %lld rows, the last part computed %lld\n", d.index,
+                           (long long) o->ne[1], (long long) g_logits_rows);
+            return FLAGOS_CORE_STATUS_FAILED;
+        }
+        const size_t bytes = std::min(g_logits_row_bytes, size_t(o->ne[0]) * sizeof(float));
         std::memset(o->data, 0, ggml_nbytes(o));
-        std::memcpy(static_cast<char *>(o->data) + (o->ne[1] - 1) * o->nb[1], g_logits.data(), bytes);
+        for (int64_t k = 0; k < o->ne[1]; ++k) {
+            std::memcpy(static_cast<char *>(o->data) + k * o->nb[1], g_logits.data() + k * g_logits_row_bytes, bytes);
+        }
         return FLAGOS_CORE_STATUS_SUCCESS;
     }
     if (fm_warm(d) != FLAGOS_CORE_STATUS_SUCCESS) {
@@ -2063,6 +2090,39 @@ enum flagos_core_status fm_replay(hexagon_device & d, const hexagon_plan & plan)
     // last part's graph end in zero rows; its FlagMega program then skips the LM head (skip-head launch flag).
     const bool   want_logits = plan.output->ne[1] > 0;
     const size_t row_in = ids ? sizeof(int32_t) : size_t(plan.input->nb[1]);
+    // The output index of each row of the call (-1: no logits wanted); out_ids lists the rows in output order.
+    std::vector<int64_t> output_of;
+    const bool returns_logits = d.programs.front().args[d.programs.front().result].name == "logits";
+    if (returns_logits) {
+        const int64_t n_out = plan.output->ne[1];
+        output_of.assign(size_t(n), -1);
+        if (plan.out_ids != nullptr) {
+            if (plan.out_ids->type != GGML_TYPE_I32 || plan.out_ids->ne[0] != n_out) {
+                GGML_LOG_ERROR("FlagOS Hexagon:%d: out_ids is not I32 [%lld]\n", d.index, (long long) n_out);
+                return FLAGOS_CORE_STATUS_FAILED;
+            }
+            for (int64_t k = 0; k < n_out; ++k) {
+                const int32_t r = static_cast<const int32_t *>(plan.out_ids->data)[k];
+                if (r < 0 || r >= n || output_of[size_t(r)] >= 0) {
+                    GGML_LOG_ERROR("FlagOS Hexagon:%d: out_ids[%lld] = %d (call of %lld rows)\n", d.index,
+                                   (long long) k, r, (long long) n);
+                    return FLAGOS_CORE_STATUS_FAILED;
+                }
+                output_of[size_t(r)] = k;
+            }
+        } else if (n_out == n) {
+            for (int64_t r = 0; r < n; ++r) output_of[size_t(r)] = r;
+        } else if (n_out == 1) {
+            output_of[size_t(n - 1)] = 0;
+        } else if (n_out != 0) {
+            GGML_LOG_ERROR("FlagOS Hexagon:%d: %lld output rows of %lld and no out_ids\n", d.index, (long long) n_out,
+                           (long long) n);
+            return FLAGOS_CORE_STATUS_FAILED;
+        }
+        g_logits_rows = 0;
+        g_logits_row_bytes = 0;
+        g_logits.clear();
+    }
     const std::vector<std::pair<const fm_program *, int64_t>> chunks = plan_chunks_at(d, n, d.length);
     int64_t done = 0;
     for (const auto & chunk : chunks) {
@@ -2076,8 +2136,13 @@ enum flagos_core_status fm_replay(hexagon_device & d, const hexagon_plan & plan)
             std::memcpy(static_cast<char *>(in.buf.base) + r * row_in, src + std::min<int64_t>(r, take - 1) * row_in,
                         row_in);
         }
-        const bool     last  = done + take == n;
-        const bool     head  = last && want_logits;
+        // Logits from this chunk: an all-rows program's for any output row in it; a one-row program's (its last valid
+        // row) when that row is an output.
+        const int64_t  lrows = returns_logits ? logits_rows(d.programs, *prog) : 0;
+        bool           head  = false;
+        if (want_logits && lrows > 0) {
+            for (int64_t r = lrows == 1 ? take - 1 : 0; r < take && !head; ++r) head = output_of[size_t(done + r)] >= 0;
+        }
         unsigned       flags = take < prog->rows ? unsigned(take) << 4 : 0u;
         if (!head) {
             flags |= 1u;  // skip-head: no logits wanted from this chunk
@@ -2133,13 +2198,19 @@ enum flagos_core_status fm_replay(hexagon_device & d, const hexagon_plan & plan)
             }
         }
         if (out.name == "logits") {
-            if (head) {  // the logits of the chunk's last valid row: llama.cpp's last output row
-                g_logits.assign(static_cast<const char *>(out.buf.base), static_cast<const char *>(out.buf.base) + out.nbytes);
-                if (std::strcmp(plan.output->name, "result_output") == 0) {  // the head on this device too
-                    const size_t  vocab_bytes = size_t(plan.output->ne[0]) * sizeof(float);
-                    char *        dst         = static_cast<char *>(plan.output->data);
-                    const int64_t n_out       = plan.output->ne[1];
-                    std::memcpy(dst + (n_out - 1) * plan.output->nb[1], out.buf.base, std::min(vocab_bytes, out.nbytes));
+            if (head) {  // the output rows' logits, at their output index
+                const size_t row_bytes = out.nbytes / size_t(lrows);
+                if (g_logits_row_bytes == 0) {
+                    g_logits_row_bytes = row_bytes;
+                    g_logits.assign(size_t(plan.output->ne[1]) * row_bytes, 0);
+                }
+                for (int64_t r = lrows == 1 ? take - 1 : 0; r < take; ++r) {
+                    const int64_t k = output_of[size_t(done + r)];
+                    if (k >= 0) {
+                        std::memcpy(g_logits.data() + k * row_bytes,
+                                    static_cast<const char *>(out.buf.base) + (lrows == 1 ? 0 : r) * row_bytes, row_bytes);
+                        ++g_logits_rows;
+                    }
                 }
             }
         } else {  // hidden rows [take][hidden] -> llama.cpp's output [hidden, n] at column done
@@ -2151,6 +2222,19 @@ enum flagos_core_status fm_replay(hexagon_device & d, const hexagon_plan & plan)
         }
         done += take;
         d.length += take;
+    }
+    if (returns_logits && done == n && g_logits_rows != plan.output->ne[1]) {
+        GGML_LOG_ERROR("FlagOS Hexagon:%d: logits for %lld of %lld output rows (a one-row program's row is its chunk's "
+                       "last; build with --all-logits)\n", d.index, (long long) g_logits_rows,
+                       (long long) plan.output->ne[1]);
+        return FLAGOS_CORE_STATUS_FAILED;
+    }
+    if (returns_logits && std::strcmp(plan.output->name, "result_output") == 0) {  // the head on this device too
+        const size_t bytes = std::min(g_logits_row_bytes, size_t(plan.output->ne[0]) * sizeof(float));
+        for (int64_t k = 0; k < plan.output->ne[1]; ++k) {
+            std::memcpy(static_cast<char *>(plan.output->data) + k * plan.output->nb[1],
+                        g_logits.data() + k * g_logits_row_bytes, bytes);
+        }
     }
     if (done != n) {  // the planner could not place all rows (past the programs' KV capacity): no partial result
         GGML_LOG_ERROR("FlagOS Hexagon:%d: %lld of %lld rows planned at KV position %d (capacity %lld)\n", d.index,
