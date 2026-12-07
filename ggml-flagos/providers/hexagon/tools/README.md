@@ -8,6 +8,15 @@ API v3 `libflagmega_rt.so`):
   server; the restored turn 2 must equal the same-process turn 2.
 - `fm_abi.py`, `fm_relocmap.py`: inspect a FlagMega artifact's launch ABI / rdata relocations (debugging).
 
+Export (on the board, FlagMega's Python and llama.cpp's gguf-py on `PYTHONPATH`; writes `decode-s<part>/assets/ggml/`
+in place, so export into a copy when other runs read the build's current files):
+
+    PYTHONPATH=FLAGMEGA_SRC:LLAMA_CPP/gguf-py python -m flagmega.export.ggml_hexagon --gguf MODEL.gguf --build BUILD \
+        [--libs LIBDIR] [--kv-layout llama]
+
+`--kv-layout llama` is needed for a part compiled with paged KV blocks whose sources were rewritten for llama.cpp's KV
+layout (the 9075 prefix builds' parts 1 and 2); a part with one KV block of the whole context is llama's by default.
+
 Reference outputs (Qwen3.5-4B, 64 greedy tokens, poc prompts): 4K 75539b03 (Q4_K_M and Q8_0), 16K 287538e1 (Q4_K_M),
 1c2cecf3 (Q8_0); slot turn 2 5314d390.
 
