@@ -1928,7 +1928,12 @@ enum flagos_core_status fm_warm(hexagon_device & d) {
             const fm_arg & in = prog.args[prog.input];
             std::memset(in.buf.base, 0, in.nbytes);
             for (int k = 0; k < 2 && warm_ok; ++k) {  // the second launch is the warm cost
-                warm_ok = fm_launch(d, prog, 1u, &prog.cost_ms) == FLAGOS_CORE_STATUS_SUCCESS;  // skip-head
+                // A program ending in logits warms with its head: its first head launch lays the tied LM head's
+                // weights out in panels in place, and part 0's embedding reads those panels (embedding-panels/v1).
+                // Warmed with skip-head, a first sequence whose early calls want no logits (llama-perplexity's first
+                // half; any run with --no-warmup) embedded from the unlaid GGUF rows: NaN states.
+                const bool head = prog.args[prog.result].name == "logits";
+                warm_ok = fm_launch(d, prog, head ? 0u : 1u, &prog.cost_ms) == FLAGOS_CORE_STATUS_SUCCESS;
                 fm_reset(d);
             }
             if (!warm_ok) {
