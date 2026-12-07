@@ -8,8 +8,8 @@ API v3 `libflagmega_rt.so`):
   server; the restored turn 2 must equal the same-process turn 2.
 - `fm_abi.py`, `fm_relocmap.py`: inspect a FlagMega artifact's launch ABI / rdata relocations (debugging).
 
-Export (on the board, FlagMega's Python and llama.cpp's gguf-py on `PYTHONPATH`; writes `decode-s<part>/assets/ggml/`
-in place, so export into a copy when other runs read the build's current files):
+Export (on the board, FlagMega's Python and llama.cpp's gguf-py on `PYTHONPATH`; writes `decode-s<part>/assets/ggml/`,
+each file replaced by rename, so a hard-linked copy of a build (cp -al) can be re-exported without touching the original):
 
     PYTHONPATH=FLAGMEGA_SRC:LLAMA_CPP/gguf-py python -m flagmega.export.ggml_hexagon --gguf MODEL.gguf --build BUILD \
         [--libs LIBDIR] [--kv-layout llama]
