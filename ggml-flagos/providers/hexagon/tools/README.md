@@ -38,3 +38,29 @@ Reference outputs (Qwen3.5-4B, 64 greedy tokens, poc prompts): 4K 75539b03 (Q4_K
 
 `legacy/`: scripts of earlier PoC stages (hidden-input part 0 with the provider's host embedding, state views,
 `--tensor-split`, v81 builds). They document how those results were produced and do not run on the current provider.
+
+## Accuracy (llama-perplexity, Qwen3.5-4B Q4_K_M)
+
+Reference: the same Q4_K_M weights dequantized to F32 (`llama-quantize --allow-requantize MODEL.gguf F32.gguf F32`)
+on llama.cpp's CPU backend. llama.cpp's CPU backend on the Q4_K_M GGUF itself is no accuracy reference: it quantizes
+the activations to Q8_K, which costs more than the Hexagon programs' numerics.
+
+Provider runs need a FlagMega build with `--all-logits` (every prefill row's logits) and small prefill sizes, e.g.
+`build_ggml.py --all-logits --prefill-sizes 64,32,8,2 --context 4096`; flash attention on (`-fa on` or the default
+`auto`; `-fa off` is refused at bind). Command (base file from the F32 run, then each candidate against it):
+
+    llama-perplexity -m MODEL -f TEXT -c 4096 -b 1024 -ub 512 -ngl 99 -fa on -ot token_embd=FlagOS:Hexagon:0 \
+        --chunks 2 --kl-divergence-base F32.kld --kl-divergence
+
+QCS9075, 2 chunks of 4096 tokens of the poc 16K prompt (KLD against the F32 base, per chunk's scored half):
+
+| run | PPL | mean KLD chunk 1 / 2 |
+|---|---|---|
+| F32 (dequantized Q4_K_M, CPU) | 13.9947 | reference |
+| FlagOS Hexagon provider (prefill programs) | 14.0005 | 0.0087 / 0.0005 |
+| FlagOS Hexagon, decode programs only (one row per call) | - | 0.0032 / 0.0000 |
+| llama.cpp CPU, Q4_K_M GGUF | 13.9018 | 0.2268 / 0.0066 |
+
+The CPU backend's lower PPL is not higher accuracy: its KLD to the F32 reference is about 26x the provider's (the
+first chunk, repetitive README text, carries its tail). An FP32-softmax prefill build gave PPL 13.9860 and no lower KLD.
+`--no-warmup` runs give logits byte-identical to warmed runs.

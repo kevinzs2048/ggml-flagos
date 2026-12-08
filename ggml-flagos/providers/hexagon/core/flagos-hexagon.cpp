@@ -302,17 +302,21 @@ size_t            g_logits_row_bytes = 0;
 
 // A program's logits rows: 1 (the head reads the chunk's last valid row: a decode program or a last_logits prefill
 // chunk) or all its rows (a prefill chunk built with --all-logits, for llama-perplexity); 0 when it returns no logits.
-// One row's size is the smallest logits result of the part (its decode program's).
+// One row's size is the logits result of the part's one-row (decode) program; -1 when the part has none (fm_bind
+// refuses such a part: its prefill results could not be told apart).
 int64_t logits_rows(const std::vector<fm_program> & programs, const fm_program & prog) {
     const fm_arg & res = prog.args[prog.result];
     if (res.name != "logits") {
         return 0;
     }
-    size_t row = res.nbytes;
+    size_t row = 0;
     for (const fm_program & q : programs) {
-        if (q.args[q.result].name == "logits") {
-            row = std::min(row, q.args[q.result].nbytes);
+        if (q.rows == 1 && q.args[q.result].name == "logits") {
+            row = q.args[q.result].nbytes;
         }
+    }
+    if (row == 0) {
+        return -1;
     }
     return prog.rows > 1 && res.nbytes == size_t(prog.rows) * row ? prog.rows : 1;
 }
@@ -1675,8 +1679,14 @@ bool fm_bind(hexagon_device & d, hexagon_plan & plan) {
     for (const fm_program & prog : d.programs) {
         const fm_arg & res = prog.args[prog.result];
         if (res.name == "logits") {
+            const int64_t lrows = logits_rows(d.programs, prog);
+            if (lrows < 0) {
+                GGML_LOG_ERROR("FlagOS Hexagon:%d: the part returns logits but has no one-row (decode) program to size "
+                               "a row by\n", d.index);
+                return false;
+            }
             // More than one output row needs every prefill chunk to return all its rows' logits (--all-logits).
-            if (plan.output->ne[1] > 1 && prog.rows > 1 && logits_rows(d.programs, prog) == 1) {
+            if (plan.output->ne[1] > 1 && prog.rows > 1 && lrows == 1) {
                 GGML_LOG_ERROR("FlagOS Hexagon:%d: logits wanted for %lld rows; program %u computes its last row's only "
                                "(build with --all-logits for llama-perplexity)\n", d.index,
                                (long long) plan.output->ne[1], prog.id);
@@ -1699,6 +1709,8 @@ volatile long long g_last_launch[5] = { -1, -1, -1, -1, 0 };
 
 // FLAGOS_HEXAGON_KERNEL_PROFILE=1 with a kernel-profiling library (FTT_KERNEL_PROFILE): per part, the summed table
 // of the decode (1-row) and the prefill launches (u64 microseconds at [i], calls at [512 + i]), printed at exit.
+// The table is FlagMega's ftt_kernel_profile[1024] (codegen/cpp/build.py), copied after the reply's 16-byte header
+// when the reply has room for it (libraries without FTT_KERNEL_PROFILE return zeros).
 constexpr int KPROF_WORDS = 1024;
 struct kernel_profile {
     std::vector<unsigned long long> sum[HEXAGON_MAX_DEVICES][2];
@@ -1765,16 +1777,18 @@ enum flagos_core_status fm_launch(hexagon_device & d, const fm_program & prog, u
         const int      count = int(fds.size());
         rc = g_fmh.launch_chain_reply(d.index, 1, &word, &count, fds.data(), offsets.data(), &entry, &dsp_us, &host_us,
                                       reply.data(), int(reply.size()));
-        const int k = prog.rows > 1 ? 1 : 0;
-        auto &    s = g_kprof.sum[d.index][k];
-        s.resize(KPROF_WORDS);
-        for (int i = 0; i < KPROF_WORDS; ++i) {
-            unsigned long long v = 0;
-            std::memcpy(&v, reply.data() + 16 + 8 * i, 8);
-            s[size_t(i)] += v;
+        if (rc == 0 && entry == 0) {  // a failed launch's reply holds no table
+            const int k = prog.rows > 1 ? 1 : 0;
+            auto &    s = g_kprof.sum[d.index][k];
+            s.resize(KPROF_WORDS);
+            for (int i = 0; i < KPROF_WORDS; ++i) {
+                unsigned long long v = 0;
+                std::memcpy(&v, reply.data() + 16 + 8 * i, 8);
+                s[size_t(i)] += v;
+            }
+            g_kprof.launches[d.index][k] += 1;
+            g_kprof.dsp_us[d.index][k] += dsp_us;
         }
-        g_kprof.launches[d.index][k] += 1;
-        g_kprof.dsp_us[d.index][k] += dsp_us;
     } else {
         rc = g_fmh.launch_program(d.index, prog.id | (flags << 16), int(fds.size()), fds.data(), offsets.data(),
                                   &entry, &dsp_us, &host_us);
@@ -1936,11 +1950,13 @@ enum flagos_core_status fm_warm(hexagon_device & d) {
             const fm_arg & in = prog.args[prog.input];
             std::memset(in.buf.base, 0, in.nbytes);
             for (int k = 0; k < 2 && warm_ok; ++k) {  // the second launch is the warm cost
-                // A program ending in logits warms with its head: its first head launch lays the tied LM head's
-                // weights out in panels in place, and part 0's embedding reads those panels (embedding-panels/v1).
-                // Warmed with skip-head, a first sequence whose early calls want no logits (llama-perplexity's first
-                // half; any run with --no-warmup) embedded from the unlaid GGUF rows: NaN states.
-                const bool head = prog.args[prog.result].name == "logits";
+                // A program ending in logits warms its first launch with its head: the first head launch lays the
+                // tied LM head's weights out in panels in place, and part 0's embedding reads those panels
+                // (embedding-panels/v1). Warmed with skip-head only, a first sequence whose early calls want no
+                // logits (llama-perplexity's first half; any run with --no-warmup) embedded from the unlaid GGUF
+                // rows: NaN states. The second launch (the cost the chunk planner compares) skips the head, as
+                // before: an --all-logits program's head would otherwise dominate its cost.
+                const bool head = k == 0 && prog.args[prog.result].name == "logits";
                 warm_ok = fm_launch(d, prog, head ? 0u : 1u, &prog.cost_ms) == FLAGOS_CORE_STATUS_SUCCESS;
                 fm_reset(d);
             }
