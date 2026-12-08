@@ -1619,6 +1619,14 @@ bool fm_bind(hexagon_device & d, hexagon_plan & plan) {
             while (dst != nullptr && dst->view_src != nullptr) {
                 dst = dst->view_src;
             }
+            // Without flash attention llama.cpp keeps V transposed and writes it element by element (rows of one
+            // value); FlagMega's attention reads the flash-attention layout (a cell's K and V rows).
+            if (dst != nullptr && std::strncmp(dst->name, "cache_v_l", 9) == 0 && t->src[0] != nullptr &&
+                t->src[0]->ne[0] == 1 && dst->ne[0] != 1) {
+                GGML_LOG_ERROR("FlagOS Hexagon:%d: %s is transposed (flash attention off); FlagMega reads the flash "
+                               "attention layout: run with -fa on\n", d.index, dst->name);
+                return false;
+            }
             if (dst != nullptr && (std::strncmp(dst->name, "cache_k_l", 9) == 0 || std::strncmp(dst->name, "cache_v_l", 9) == 0) &&
                 std::find(plan.kv_idx.begin(), plan.kv_idx.end(), t->src[1]) == plan.kv_idx.end()) {
                 plan.kv_idx.push_back(t->src[1]);
