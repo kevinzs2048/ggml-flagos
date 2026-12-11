@@ -724,7 +724,7 @@ std::string tensor_split_hint() {
         r.emplace_back(lo, hi);
     }
     double prev = 0;
-    char   buf[96];
+    char   buf[192];  // the last piece is ~110 characters
     for (size_t k = 0; k < r.size(); ++k) {
         std::snprintf(buf, sizeof(buf), "%s[%d..%d]", k ? " " : "", r[k].first, r[k].second);
         ranges += buf;
