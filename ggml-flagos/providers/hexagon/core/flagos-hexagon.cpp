@@ -196,6 +196,54 @@ struct hexagon_buffer {
 
 struct hexagon_device;
 
+// llama.cpp's tensor names the provider binds by (TODO A9). They appear only here: a llama.cpp rename shows up as a
+// refused bind or placement (logged with the name), never as a wrong result, and load_part checks every name a part
+// declares against this table. Where llama.cpp makes them:
+//   weights           GGUF names (llama-arch.cpp LLM_TENSOR_NAMES)
+//   cache_k/v_l<il>   llama-kv-cache.cpp; cache_r/s_l<il> llama-memory-recurrent.cpp
+//   result_output, inp_pos, out_ids   llama-graph.cpp
+namespace llama_name {
+constexpr const char * TOKEN_EMBD    = "token_embd.weight";  // also the tied LM head (Qwen3.5)
+constexpr const char * OUTPUT        = "output";             // prefix of the LM head's weights
+constexpr const char * OUTPUT_NORM   = "output_norm.weight";
+constexpr const char * LAYER_PREFIX  = "blk.";               // blk.<il>.<kind>
+constexpr const char * ATTN_Q        = "attn_q.weight";      // marks a full-attention layer
+constexpr const char * SSM_CONV1D    = "ssm_conv1d.weight";  // marks a Gated DeltaNet layer
+constexpr const char * CACHE_K       = "cache_k_l";          // cache_<k|v|r|s>_l<il>
+constexpr const char * CACHE_V       = "cache_v_l";
+constexpr const char * RESULT_OUTPUT = "result_output";
+constexpr const char * INP_POS       = "inp_pos";
+constexpr const char * OUT_IDS       = "out_ids";
+}  // namespace llama_name
+
+// blk.<il>.*: il, else -1 (kind: the rest of the name)
+int layer_of(const char * name, std::string * kind = nullptr) {
+    int il = -1, n = 0;
+    if (std::sscanf(name, "blk.%d.%n", &il, &n) != 1 || n == 0) {
+        return -1;
+    }
+    if (kind != nullptr) {
+        *kind = name + n;
+    }
+    return il;
+}
+
+int layer_of(const std::string & name, std::string * kind = nullptr) {
+    return layer_of(name.c_str(), kind);
+}
+
+// cache_<c>_l<il>: c ('k', 'v', 'r', 's') and il, else 0
+char cache_of(const char * name, int * il) {
+    char c = 0;
+    return std::sscanf(name, "cache_%c_l%d", &c, il) == 2 ? c : 0;
+}
+
+// output*.weight: a weight of the LM head
+bool is_output_weight(const char * name) {
+    const size_t n = std::strlen(name);
+    return std::strncmp(name, llama_name::OUTPUT, 6) == 0 && n > 7 && std::strcmp(name + n - 7, ".weight") == 0;
+}
+
 // FLAGOS_HEXAGON_OPLIB: a FlagMega op library (FlagMega's scripts/hexagon_provider/build_oplib.py): single-op programs
 // compiled ahead of time, each for one ggml op at one shape (FlagMega bakes shapes into its kernels). oplib.txt, one
 // record per program: "program <id> <ggml op> <types> <ne...> <eps|-> <dir>", then its launch arguments in order,
@@ -563,10 +611,7 @@ enum flagos_core_status rt_device_memory(void * p, void *, size_t * free, size_t
         for (int i = 0; i < g_count; ++i) {
             int hi = -1;
             for (const auto & kv : g_devices[i].slots) {
-                int il = -1;
-                if (std::sscanf(kv.first.c_str(), "blk.%d.", &il) == 1) {
-                    hi = std::max(hi, il);
-                }
+                hi = std::max(hi, layer_of(kv.first));
             }
             cum.push_back(i + 1 == g_count ? 1.0 : (hi + 0.75) / a);
             if (hi < 0 || g_devices[i].block_count != g_devices[0].block_count || (i > 0 && cum[i] <= cum[i - 1])) {
@@ -604,9 +649,9 @@ int state_tensor(const hexagon_device * d, const ggml_tensor * t, size_t * offse
     if (d->programs.empty() || t == nullptr) {
         return -1;
     }
-    char kind = 0;
-    int  il   = -1;
-    if (std::sscanf(t->name, "cache_%c_l%d", &kind, &il) != 2) {
+    int        il   = -1;
+    const char kind = cache_of(t->name, &il);
+    if (kind == 0) {
         return -1;
     }
     const int k = kind == 'k' || kind == 'v' ? 0 : kind == 'r' ? 1 : kind == 's' ? 2 : -1;
@@ -670,8 +715,8 @@ std::string tensor_split_hint() {
     for (int i = 0; i < g_count; ++i) {
         int lo = 1 << 30, hi = -1;
         for (const auto & kv : g_devices[i].slots) {
-            int il = -1;
-            if (std::sscanf(kv.first.c_str(), "blk.%d.", &il) == 1) {
+            const int il = layer_of(kv.first);
+            if (il >= 0) {
                 lo = std::min(lo, il);
                 hi = std::max(hi, il);
             }
@@ -965,7 +1010,7 @@ size_t rt_tensor_alloc_size(void * p, const ggml_tensor * t) {
 // slice idx at ((c >> 3) * 3 + h) * 8 + (c & 7) for llama.cpp's [c][h]). False: not a cache_r of this part.
 bool state_xfer(hexagon_device & d, const ggml_tensor * t, size_t soff, size_t sz, char * host, bool to_state) {
     int il = -1;
-    if (std::sscanf(t->name, "cache_r_l%d", &il) != 1) {
+    if (cache_of(t->name, &il) != 'r') {
         return false;
     }
     const int              idx = index_of(d.gdn_layers, il);
@@ -1161,8 +1206,8 @@ enum flagos_core_status rt_place_tensors(void * p, ggml_tensor * const * tensors
         }
         const hexagon_device * owner = nullptr;
         const rdata_slot *     s     = slot_of(d, tensors[i], &owner);
-        int                    il    = -1;
-        if (s != nullptr && owner != d && std::sscanf(tensors[i]->name, "blk.%d.", &il) == 1) {
+        const int              il    = layer_of(tensors[i]->name);
+        if (s != nullptr && owner != d && il >= 0) {
             // a layer of another part: llama.cpp's layer split does not match the FlagMega build's
             GGML_LOG_ERROR("FlagOS Hexagon:%d: %s was given to this device but layer %d belongs to FlagMega part %d: %s\n",
                            d->index, tensors[i]->name, il, owner->index, tensor_split_hint().c_str());
@@ -1398,16 +1443,29 @@ bool load_part(hexagon_device & d) {
     if (!load_manifest(d)) {
         return false;
     }
+    bool layers = false;
     for (const auto & kv : d.slots) {  // layer kinds from the part's weights: attn_q -> full attention, ssm_conv1d -> GDN
-        int il = -1;
-        char kind[64] = {};
-        if (std::sscanf(kv.first.c_str(), "blk.%d.%63s", &il, kind) == 2) {
-            if (std::strcmp(kind, "attn_q.weight") == 0) {
+        std::string kind;
+        const int   il = layer_of(kv.first, &kind);
+        if (il >= 0) {
+            layers = true;
+            if (kind == llama_name::ATTN_Q) {
                 d.attn_layers.push_back(il);
-            } else if (std::strcmp(kind, "ssm_conv1d.weight") == 0) {
+            } else if (kind == llama_name::SSM_CONV1D) {
                 d.gdn_layers.push_back(il);
             }
+        } else if (kv.first != llama_name::TOKEN_EMBD && !is_output_weight(kv.first.c_str())) {
+            // every weight the part declares must be one llama.cpp names this way (llama_name): placement and bind
+            // find the part's tensors in llama.cpp's graphs by these names
+            GGML_LOG_ERROR("FlagOS Hexagon:%d: %s declares weight %s, which is not a llama.cpp tensor name the provider "
+                           "knows (token_embd.weight, output*.weight, blk.<il>.*)\n", d.index, d.part.c_str(), kv.first.c_str());
+            return false;
         }
+    }
+    if (layers && d.attn_layers.empty() && d.gdn_layers.empty()) {
+        GGML_LOG_ERROR("FlagOS Hexagon:%d: %s has layers but neither %s nor %s: the layer kinds are not llama.cpp's names\n",
+                       d.index, d.part.c_str(), llama_name::ATTN_Q, llama_name::SSM_CONV1D);
+        return false;
     }
     std::sort(d.attn_layers.begin(), d.attn_layers.end());
     std::sort(d.gdn_layers.begin(), d.gdn_layers.end());
@@ -1690,15 +1748,15 @@ bool fm_bind(hexagon_device & d, hexagon_plan & plan) {
     }
     ggml_tensor * first = ggml_graph_node(g, 0);
     plan.output         = ggml_graph_node(g, n - 1);
-    plan.pos            = find_leaf(g, "inp_pos");
+    plan.pos            = find_leaf(g, llama_name::INP_POS);
     // Qwen3.5 ties its LM head to token_embd: when that tensor sits on this device, llama.cpp schedules the head
     // here as a graph of its own; the last part's FlagMega program already computed these logits.
-    if (n == 1 && first->op == GGML_OP_MUL_MAT && std::strcmp(first->name, "result_output") == 0) {
+    if (n == 1 && first->op == GGML_OP_MUL_MAT && std::strcmp(first->name, llama_name::RESULT_OUTPUT) == 0) {
         // The rows are the last part's (its bind refuses output rows its programs cannot produce); replay checks them.
         plan.lm_tail = true;
         return true;
     }
-    plan.out_ids = find_leaf(g, "out_ids");
+    plan.out_ids = find_leaf(g, llama_name::OUT_IDS);
     if (first->op == GGML_OP_GET_ROWS && first->src[1] != nullptr && first->src[1]->type == GGML_TYPE_I32) {
         plan.input    = first->src[1];
         plan.embd     = first->src[0];
@@ -1735,7 +1793,7 @@ bool fm_bind(hexagon_device & d, hexagon_plan & plan) {
                 s = s->view_src;
             }
             if (s != nullptr && s->op == GGML_OP_NONE &&
-                (std::strncmp(s->name, "blk.", 4) == 0 || std::strncmp(s->name, "output", 6) == 0)) {
+                (std::strncmp(s->name, llama_name::LAYER_PREFIX, 4) == 0 || std::strncmp(s->name, llama_name::OUTPUT, 6) == 0)) {
                 used.insert(s->name);
             }
         }
@@ -1747,13 +1805,13 @@ bool fm_bind(hexagon_device & d, hexagon_plan & plan) {
             }
             // Without flash attention llama.cpp keeps V transposed and writes it element by element (rows of one
             // value); FlagMega's attention reads the flash-attention layout (a cell's K and V rows).
-            if (dst != nullptr && std::strncmp(dst->name, "cache_v_l", 9) == 0 && t->src[0] != nullptr &&
+            if (dst != nullptr && std::strncmp(dst->name, llama_name::CACHE_V, 9) == 0 && t->src[0] != nullptr &&
                 t->src[0]->ne[0] == 1 && dst->ne[0] != 1) {
                 GGML_LOG_ERROR("FlagOS Hexagon:%d: %s is transposed (flash attention off); FlagMega reads the flash "
                                "attention layout: run with -fa on\n", d.index, dst->name);
                 return false;
             }
-            if (dst != nullptr && (std::strncmp(dst->name, "cache_k_l", 9) == 0 || std::strncmp(dst->name, "cache_v_l", 9) == 0) &&
+            if (dst != nullptr && (std::strncmp(dst->name, llama_name::CACHE_K, 9) == 0 || std::strncmp(dst->name, llama_name::CACHE_V, 9) == 0) &&
                 std::find(plan.kv_idx.begin(), plan.kv_idx.end(), t->src[1]) == plan.kv_idx.end()) {
                 plan.kv_idx.push_back(t->src[1]);
             }
@@ -1761,7 +1819,7 @@ bool fm_bind(hexagon_device & d, hexagon_plan & plan) {
     }
     std::vector<std::string> missing, extra;
     for (const auto & kv : d.slots) {
-        if (kv.first != "token_embd.weight" && used.count(kv.first) == 0) {
+        if (kv.first != llama_name::TOKEN_EMBD && used.count(kv.first) == 0) {
             missing.push_back(kv.first);
         }
     }
@@ -1770,8 +1828,8 @@ bool fm_bind(hexagon_device & d, hexagon_plan & plan) {
     // bound by the weights' CRCs.
     int lo = 1 << 30, hi = -1;
     for (const auto & kv : d.slots) {
-        int il = -1;
-        if (std::sscanf(kv.first.c_str(), "blk.%d.", &il) == 1) {
+        const int il = layer_of(kv.first);
+        if (il >= 0) {
             lo = std::min(lo, il);
             hi = std::max(hi, il);
         }
@@ -1780,9 +1838,8 @@ bool fm_bind(hexagon_device & d, hexagon_plan & plan) {
     // packed with source ranges declares only the GGUF tensors it keeps raw, rdata index v5).
     const bool head = d.index == g_count - 1;
     for (const std::string & name : used) {
-        int il = -1;
-        if (d.slots.count(name) == 0 && !(std::sscanf(name.c_str(), "blk.%d.", &il) == 1 && il >= lo && il <= hi) &&
-            !(head && name == "output_norm.weight")) {
+        const int il = layer_of(name);
+        if (d.slots.count(name) == 0 && !(il >= 0 && il >= lo && il <= hi) && !(head && name == llama_name::OUTPUT_NORM)) {
             extra.push_back(name);
         }
     }
@@ -1815,7 +1872,7 @@ bool fm_bind(hexagon_device & d, hexagon_plan & plan) {
                 return false;
             }
         } else if (res.nbytes != size_t(prog.rows) * size_t(plan.output->nb[1]) ||
-                   std::strcmp(plan.output->name, "result_output") == 0) {
+                   std::strcmp(plan.output->name, llama_name::RESULT_OUTPUT) == 0) {
             GGML_LOG_ERROR("FlagOS Hexagon:%d: program %u returns %s (%zu bytes for %d rows), the graph ends in %s (%zu "
                            "bytes per row)\n", d.index, prog.id, res.name.c_str(), res.nbytes, prog.rows,
                            plan.output->name, size_t(plan.output->nb[1]));
@@ -2380,7 +2437,7 @@ enum flagos_core_status fm_replay(hexagon_device & d, const hexagon_plan & plan)
                        (long long) plan.output->ne[1]);
         return FLAGOS_CORE_STATUS_FAILED;
     }
-    if (returns_logits && std::strcmp(plan.output->name, "result_output") == 0) {  // the head on this device too
+    if (returns_logits && std::strcmp(plan.output->name, llama_name::RESULT_OUTPUT) == 0) {  // the head on this device too
         const size_t bytes = std::min(g_logits_row_bytes, size_t(plan.output->ne[0]) * sizeof(float));
         for (int64_t k = 0; k < plan.output->ne[1]; ++k) {
             std::memcpy(static_cast<char *>(plan.output->data) + k * plan.output->nb[1],
@@ -2762,19 +2819,17 @@ bool part_layer_weight(const hexagon_device & d, const ggml_tensor * t) {
     }
     int lo = INT32_MAX, hi = -1;
     for (const auto & kv : d.slots) {
-        int il = -1;
-        if (std::sscanf(kv.first.c_str(), "blk.%d.", &il) == 1) {
+        const int il = layer_of(kv.first);
+        if (il >= 0) {
             lo = std::min(lo, il);
             hi = std::max(hi, il);
         }
     }
-    int il = -1;
-    if (std::sscanf(t->name, "blk.%d.", &il) == 1) {
+    const int il = layer_of(t->name);
+    if (il >= 0) {
         return il >= lo && il <= hi;
     }
-    const size_t n = std::strlen(t->name);
-    return d.index + 1 == g_count && std::strncmp(t->name, "output", 6) == 0 && n > 7 &&
-           std::strcmp(t->name + n - 7, ".weight") == 0;
+    return d.index + 1 == g_count && is_output_weight(t->name);
 }
 
 // Some of the part's weight chunks allocated by ggml, others not: llama.cpp keeps part of the part's layers on another
