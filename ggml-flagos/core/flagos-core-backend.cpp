@@ -443,7 +443,9 @@ bool core_plan_n(ggml_backend_buffer_type_t buft, ggml_tensor * const * tensors,
         }
         n_provider = plan.size();
     } else if (st != FLAGOS_CORE_STATUS_UNSUPPORTED) {
-        log_status(dev, "place_tensors", st);
+        if (for_allocation) {  // a size query (get_alloc_size, a dry run) repeats it for every tensor: the provider logs
+            log_status(dev, "place_tensors", st);  // its reason once, at allocation
+        }
         return false;
     }
     core_pack(buft, tensors, n, skip, plan);
