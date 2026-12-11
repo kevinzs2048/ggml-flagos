@@ -302,6 +302,7 @@ struct hexagon_device {
     // llama.cpp's weight buffer selection asked this device about one of its part's weights: the model is being
     // loaded onto it (a dry run without allocation too: common_fit's memory probe). Kept for the process.
     bool                       model_seen      = false;
+    bool incomplete_logged = false;  // part_incomplete() reported
     bool                       oplib           = false;  // an op library device (FLAGOS_HEXAGON_OPLIB), no model
     std::vector<oplib_prog>    oplib_progs;
     struct manifest_arg {
@@ -1094,7 +1095,22 @@ enum flagos_core_status rt_place_tensors(void * p, ggml_tensor * const * tensors
         size_t    slot = 0;
         const int sk   = state_tensor(d, tensors[i], &off, &slot);
         if (sk >= 0) {
-            const std::string why = state_refusal(d, tensors[i], sk, slot);
+            std::string why = state_refusal(d, tensors[i], sk, slot);
+            if (why.empty() && out->for_allocation && g_place) {
+                // the KV and states are allocated after the weights: a weight chunk ggml did not place means
+                // llama.cpp keeps (part of) this part's layers on another backend (-ngl 0, a smaller -ngl)
+                size_t missing = 0, total = 0;
+                for (const auto & c : d->chunks) {
+                    total += c.weights ? 1 : 0;
+                    missing += (c.weights && c.buf.base == nullptr) ? 1 : 0;
+                }
+                if (missing > 0) {
+                    why = "FlagOS Hexagon:" + std::to_string(d->index) + ": " + tensors[i]->name + ": " +
+                          std::to_string(missing) + " of " + std::to_string(total) + " weight chunks of FlagMega part " +
+                          d->part + " are not on this device (llama.cpp keeps their layers elsewhere: -ngl 0 or a "
+                          "smaller -ngl); the part runs only with all its layers here: use -ngl 99";
+                }
+            }
             if (!why.empty()) {
                 if (out->for_allocation) {
                     GGML_LOG_ERROR("%s\n", why.c_str());
@@ -2679,19 +2695,96 @@ bool part_weight(const hexagon_device & d, const ggml_tensor * t) {
 //    scheduler aborts on a tensor in a buffer whose device refuses its op.
 //  - any other op (no model: test-backend-ops, another model's graph): no. Claiming it would hand the device a graph
 //    it cannot run (test-backend-ops before this contract: every case claimed, every case failed).
+// A tensor in another FlagOS Hexagon device's buffer. Every device accepts host buffers (accepts_host_buffers), and the
+// devices' dmabufs are host buffers, so without this check ggml-sched gives the first device ops whose weights (or KV
+// views) another device holds: llama-bench's graphs then reached part 0 with a piece of layer 10.
+bool foreign_tensor(const hexagon_device & d, const ggml_tensor * t) {
+    while (t != nullptr && t->view_src != nullptr) {
+        t = t->view_src;
+    }
+    if (t == nullptr || t->buffer == nullptr || t->buffer->buft == &d.core_dev.buffer_type ||
+        ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE ||
+        (t->name[0] != '\0' && d.slots.count(t->name) != 0)) {  // one of this part's weights held by another device
+        return false;                                              // (the tied LM head reads part 0's token_embd)
+    }
+    return true;  // a weight or cache in another device's (or the CPU's) buffer
+}
+
+// A weight probe for the part's layer range: blk.<il>.* with il in the part's layers, or a weight outside the layers
+// (output_norm) for the last part. FlagMega folds some weights (the layers' attn_norm) into derived constants, so
+// they are no part weights by name, but they belong to the part's layers: refusing them left them in a CPU buffer
+// when llama.cpp asked before any part weight (llama-bench, no common_fit dry run), and the scheduler then ran the
+// op on another device.
+bool part_layer_weight(const hexagon_device & d, const ggml_tensor * t) {
+    while (t != nullptr && t->view_src != nullptr) {
+        t = t->view_src;
+    }
+    if (t == nullptr || t->name[0] == '\0' || t->buffer == nullptr || t->buffer->buft != &d.core_dev.buffer_type) {
+        return false;  // (llama.cpp probes with the weight in a 0-byte buffer of the candidate type, usage any)
+    }
+    int lo = INT32_MAX, hi = -1;
+    for (const auto & kv : d.slots) {
+        int il = -1;
+        if (std::sscanf(kv.first.c_str(), "blk.%d.", &il) == 1) {
+            lo = std::min(lo, il);
+            hi = std::max(hi, il);
+        }
+    }
+    int il = -1;
+    if (std::sscanf(t->name, "blk.%d.", &il) == 1) {
+        return il >= lo && il <= hi;
+    }
+    const size_t n = std::strlen(t->name);
+    return d.index + 1 == g_count && std::strncmp(t->name, "output", 6) == 0 && n > 7 &&
+           std::strcmp(t->name + n - 7, ".weight") == 0;
+}
+
+// Some of the part's weight chunks allocated by ggml, others not: llama.cpp keeps part of the part's layers on another
+// backend (-ngl 0 with token_embd overridden to this device, or a split llama.cpp chose itself). The part cannot run;
+// the device claims nothing, so the scheduler leaves every op (including those reading the weights it holds, which
+// are host-visible) to the CPU instead of handing the device pieces its compute buffer was never reserved for.
+bool part_incomplete(hexagon_device & d) {
+    if (!g_place) {
+        return false;
+    }
+    size_t have = 0, miss = 0;
+    for (const auto & c : d.chunks) {
+        have += (c.weights && c.buf.base != nullptr) ? 1 : 0;
+        miss += (c.weights && c.buf.base == nullptr) ? 1 : 0;
+    }
+    if (have == 0 || miss == 0) {
+        return false;
+    }
+    if (!d.incomplete_logged) {
+        d.incomplete_logged = true;
+        GGML_LOG_WARN("FlagOS Hexagon:%d: only %zu of %zu weight chunks of FlagMega part %s are on this device (llama.cpp "
+                      "keeps the other layers elsewhere, e.g. -ngl 0): the device runs nothing, use -ngl 99 to run the "
+                      "part\n", d.index, have, have + miss, d.part.c_str());
+    }
+    return true;
+}
+
 bool rt_supports_op(void * p, const ggml_tensor * op) {
     hexagon_device * d = dev_of(p);
     if (d->oplib) {  // an op library device: exactly the ops it has a program for
         return oplib_match(*d, op) != nullptr;
     }
-    if (d->programs.empty()) {
+    if (d->programs.empty() || part_incomplete(*d)) {
         return false;
+    }
+    if (foreign_tensor(*d, op)) {
+        return false;
+    }
+    for (int i = 0; i < GGML_MAX_SRC; ++i) {
+        if (foreign_tensor(*d, op->src[i])) {
+            return false;
+        }
     }
     if (d->model_seen || model_bound(*d)) {
         return true;
     }
     for (int i = 0; i < GGML_MAX_SRC; ++i) {
-        if (part_weight(*d, op->src[i])) {
+        if (part_weight(*d, op->src[i]) || part_layer_weight(*d, op->src[i])) {
             d->model_seen = true;
             return true;
         }
@@ -2773,8 +2866,13 @@ bool rt_plan_build(void * p, void * plan_opaque, ggml_cgraph * g, bool, flagos_c
         d->weights_checked = true;
     }
     plan->fm      = !d->programs.empty() && fm_bind(*d, *plan);
-    if (!plan->fm) {
-        return false;  // fail-closed: a graph this part's FlagMega programs do not cover
+    if (!plan->fm) {  // fail-closed: a graph this part's FlagMega programs do not cover
+        GGML_LOG_ERROR("FlagOS Hexagon:%d: refused a graph of %d nodes (%s .. %s): FlagMega part %s runs its whole layer "
+                       "range as one graph; llama.cpp gave it %s\n", d->index, n, n > 0 ? ggml_graph_node(g, 0)->name : "-",
+                       n > 0 ? ggml_graph_node(g, n - 1)->name : "-", d->part.c_str(),
+                       n < 8 ? "a piece of it (part of the range went to another backend: GGML_SCHED_DEBUG=2 shows the "
+                               "splits)" : "a graph it does not recognize");
+        return false;
     }
     out->n_steps        = 1;
     out->workspace_size = 0;

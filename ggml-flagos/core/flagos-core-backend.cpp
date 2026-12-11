@@ -855,8 +855,21 @@ ggml_backend_buffer_type_t core_device_buffer_type(ggml_backend_dev_t dev) {
 
 bool core_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     auto * dctx = core_device_from_dev(dev);
-    if (ggml_op_is_empty(op->op) || ggml_is_empty(op)) {
+    if (ggml_op_is_empty(op->op)) {
         return true;
+    }
+    if (ggml_is_empty(op)) {
+        // nothing to compute, but the scheduler still puts the node in a split of the device that claims it. A result
+        // already in a buffer: only that buffer's device (an empty write into a cache in another backend's buffer,
+        // llama.cpp's recurrent-state copies with 0 rows). No buffer yet (0 output rows in a prefill ubatch): the
+        // provider decides, as for the same op with rows. Claiming either everywhere put such nodes in a split of a
+        // device that reserved no compute buffer (-ngl 0), and ggml-alloc aborted.
+        const ggml_tensor * t = op->view_src != nullptr ? op->view_src : op;
+        const ggml_backend_buffer_t b = op->buffer != nullptr ? op->buffer : t->buffer;
+        if (b != nullptr) {
+            return b->buft == &dctx->buffer_type;
+        }
+        return dctx->ops.supports_op(dctx->provider_ctx, op);
     }
     if (flagos_core_op_disabled(op->op, prefix_of(dctx))) {
         return false;
