@@ -190,6 +190,7 @@ struct hexagon_buffer {
     size_t size    = 0;
     int    fd      = -1;  // -1: host memory
     int    session = -1;  // the session it is allocated in when not the allocating device's (a placed chunk)
+    int    owner   = -1;  // the session that allocated a dmabuf (rt_buffer_alloc)
     bool   shared  = false;  // FLAGOS_HEXAGON_PLACE_KV: ggml's KV buffer, a FlagMega state too (device-only between CPU accesses)
 };
 
@@ -349,6 +350,11 @@ int            g_count   = 0;
 fmh_api        g_fmh;
 fmr_api        g_fmr;
 hexagon_device g_devices[HEXAGON_MAX_DEVICES];
+// FLAGOS_HEXAGON_OPLIB together with FLAGOS_HEXAGON_PARTS: the op library in a session of its own (index = the number
+// of model devices; not a ggml device). A model device no model uses yet runs its single ops there
+// (test-backend-ops), its tensors' dmabufs mapped into that session on first use (g_oplib_imported).
+hexagon_device *       g_oplib_dev = nullptr;
+std::set<const char *> g_oplib_imported;
 bool           g_trace   = false;
 bool           g_verify  = false;
 // FlagMega parts are loaded (FLAGOS_HEXAGON_PARTS): ggml allocates the weights and the sequence state.
@@ -698,6 +704,8 @@ size_t                                           g_pending_next = 0;
 // For a pending chunk holding a weight several parts share: the same chunk of the other parts (mapped too).
 std::map<size_t, std::vector<std::pair<hexagon_device *, size_t>>> g_pending_alias;
 
+bool model_bound(const hexagon_device & d);
+
 enum flagos_core_status rt_buffer_alloc(void * p, void *, size_t size, void ** out) {
     hexagon_device * d = dev_of(p);
     if (g_pending_next < g_pending.size() && g_pending[g_pending_next].second >= SIZE_MAX - 2 &&
@@ -741,7 +749,10 @@ enum flagos_core_status rt_buffer_alloc(void * p, void *, size_t size, void ** o
     // graph on token_embd's device) are host-only, so they take no space in the session's 32-bit IOVA range, where
     // a large size-aligned mapping can fail. Zero-filled like a fresh dmabuf. FLAGOS_HEXAGON_DMABUF_COMPUTE=1: dmabuf.
     static const bool dmabuf_compute = env_on("FLAGOS_HEXAGON_DMABUF_COMPUTE");
-    if (d->dsp && g_place && !dmabuf_compute) {
+    // A model device no model uses, with the op library in its own session: the buffer is a dmabuf of that session,
+    // so the op library's programs read the tensors in it (test-backend-ops).
+    const bool for_oplib = g_oplib_dev != nullptr && !d->oplib && !d->model_seen && !model_bound(*d);
+    if (d->dsp && g_place && !dmabuf_compute && !for_oplib) {
         if (posix_memalign(&b->base, 4096, size) != 0) {
             b->base = nullptr;
         }
@@ -751,16 +762,21 @@ enum flagos_core_status rt_buffer_alloc(void * p, void *, size_t size, void ** o
         }
         std::memset(b->base, 0, size);
     } else if (d->dsp) {
-        int    fd   = -1;
-        void * addr = nullptr;
-        const int rc = fmh_alloc_once(d->index, size, &fd, &addr);
+        int       fd   = -1;
+        void *    addr = nullptr;
+        const int sess = for_oplib ? g_oplib_dev->index : d->index;
+        const int rc   = fmh_alloc_once(sess, size, &fd, &addr);
         if (rc != 0) {
             GGML_LOG_ERROR("FlagOS Hexagon:%d: dmabuf allocation of %zu bytes failed (%d)\n", d->index, size, rc);
             delete b;
             return FLAGOS_CORE_STATUS_ALLOC_FAILED;
         }
-        b->fd   = fd;
-        b->base = addr;
+        b->fd    = fd;
+        b->base  = addr;
+        b->owner = sess;
+        if (sess != d->index) {
+            b->session = sess;  // freed in that session (rt_buffer_free)
+        }
     } else {
         // page-aligned like a dmabuf mapping (the buffer type promises HEXAGON_ALIGNMENT for every tensor)
         if (posix_memalign(&b->base, 4096, size) != 0) {
@@ -771,7 +787,7 @@ enum flagos_core_status rt_buffer_alloc(void * p, void *, size_t size, void ** o
             return FLAGOS_CORE_STATUS_ALLOC_FAILED;
         }
     }
-    d->allocated += size;
+    (b->session >= 0 ? g_devices[b->session] : *d).allocated += size;  // the session it is in (rt_buffer_free)
     g_live[static_cast<const char *>(b->base)] = b;
     if (g_trace) {
         GGML_LOG_INFO("FlagOS Hexagon:%d: buffer %zu MiB (%s), device total %zu MiB\n", d->index, size >> 20,
@@ -788,6 +804,9 @@ void rt_buffer_free(void * p, void * buf) {
         return;
     }
     g_live.erase(static_cast<const char *>(b->base));
+    if (g_oplib_dev != nullptr && g_oplib_imported.erase(static_cast<const char *>(b->base)) != 0) {
+        g_fmh.free(g_oplib_dev->index, b->base);  // an import: unmaps it from the op library's session only
+    }
     for (int i = 0; i < g_count; ++i) {  // a placed weight chunk: the part no longer has it
         for (auto & c : g_devices[i].chunks) {
             if (c.weights && c.buf.base == b->base) {
@@ -2532,10 +2551,12 @@ bool oplib_tensor_ok(const hexagon_device & d, const ggml_tensor * t) {
 }
 
 // The program for exactly this op (type, shape, eps; no broadcast, no views across buffers), else nullptr.
-const oplib_prog * oplib_match(const hexagon_device & d, const ggml_tensor * op) {
-    const ggml_tensor * a = op->src[0];
-    const ggml_tensor * b = op->src[1];
-    if (a == nullptr || !oplib_tensor_ok(d, op) || !oplib_tensor_ok(d, a) || (b != nullptr && !oplib_tensor_ok(d, b))) {
+// d: the device holding the op library; bufs: the device whose buffers the tensors must be in (default d).
+const oplib_prog * oplib_match(const hexagon_device & d, const ggml_tensor * op, const hexagon_device * bufs = nullptr) {
+    const hexagon_device & bd = bufs != nullptr ? *bufs : d;
+    const ggml_tensor *    a  = op->src[0];
+    const ggml_tensor *    b  = op->src[1];
+    if (a == nullptr || !oplib_tensor_ok(bd, op) || !oplib_tensor_ok(bd, a) || (b != nullptr && !oplib_tensor_ok(bd, b))) {
         return nullptr;
     }
     for (const oplib_prog & pr : d.oplib_progs) {
@@ -2587,7 +2608,7 @@ const oplib_prog * oplib_match(const hexagon_device & d, const ggml_tensor * op)
 }
 
 // (dmabuf fd, offset) of a tensor in one of the provider's buffers.
-bool oplib_locate(const ggml_tensor * t, int * fd, unsigned long long * off) {
+bool oplib_locate(const ggml_tensor * t, int * fd, unsigned long long * off, const hexagon_buffer ** buf = nullptr) {
     const char * p  = static_cast<const char *>(t->data);
     auto         it = g_live.upper_bound(p);
     if (p == nullptr || it == g_live.begin()) {
@@ -2600,10 +2621,17 @@ bool oplib_locate(const ggml_tensor * t, int * fd, unsigned long long * off) {
     }
     *fd  = b->fd;
     *off = (unsigned long long) (p - it->first);
+    if (buf != nullptr) {
+        *buf = b;
+    }
     return true;
 }
 
 enum flagos_core_status oplib_replay(hexagon_device & d, const hexagon_plan & plan) {
+    const int run = d.oplib ? d.index : (g_oplib_dev != nullptr ? g_oplib_dev->index : -1);
+    if (run < 0) {
+        return FLAGOS_CORE_STATUS_FAILED;
+    }
     for (const auto & step : plan.oplib_steps) {
         const oplib_prog * pr = step.first;
         ggml_tensor *      op = step.second;
@@ -2621,10 +2649,20 @@ enum flagos_core_status oplib_replay(hexagon_device & d, const hexagon_plan & pl
             }
             int                fd  = a.buf.fd;
             unsigned long long off = 0;
-            if (t != nullptr && !oplib_locate(t, &fd, &off)) {
+            const hexagon_buffer * hb = nullptr;
+            if (t != nullptr && !oplib_locate(t, &fd, &off, &hb)) {
                 GGML_LOG_ERROR("FlagOS Hexagon:%d: %s (%s of program %u) is not in a cDSP buffer\n", d.index, t->name,
                                a.name.c_str(), pr->id);
                 return FLAGOS_CORE_STATUS_FAILED;
+            }
+            if (hb != nullptr && hb->owner != run &&
+                g_oplib_imported.count(static_cast<const char *>(hb->base)) == 0) {  // a model device's buffer
+                if (g_fmh.import(run, hb->fd, hb->base, hb->size) != 0) {
+                    GGML_LOG_ERROR("FlagOS Hexagon:%d: mapping %s into the op library's session %d failed\n", d.index,
+                                   t->name, run);
+                    return FLAGOS_CORE_STATUS_FAILED;
+                }
+                g_oplib_imported.insert(static_cast<const char *>(hb->base));
             }
             if (fd < 0) {
                 GGML_LOG_ERROR("FlagOS Hexagon:%d: program %u argument %s (%s) has no buffer\n", d.index, pr->id,
@@ -2637,8 +2675,8 @@ enum flagos_core_status oplib_replay(hexagon_device & d, const hexagon_plan & pl
         int                entry   = 0;
         unsigned long long dsp_us  = 0;
         double             host_us = 0;
-        const int rc = g_fmh.launch_program(d.index, pr->id, int(fds.size()), fds.data(), offsets.data(), &entry,
-                                            &dsp_us, &host_us);
+        const int rc = g_fmh.launch_program(run, pr->id, int(fds.size()), fds.data(), offsets.data(), &entry, &dsp_us,
+                                            &host_us);
         if (rc != 0 || entry != 0) {
             GGML_LOG_ERROR("FlagOS Hexagon:%d: op library program %u (%s) launch failed (rc %d, entry %d)\n", d.index,
                            pr->id, pr->op.c_str(), rc, entry);
@@ -2789,7 +2827,8 @@ bool rt_supports_op(void * p, const ggml_tensor * op) {
             return true;
         }
     }
-    return false;
+    // no model here (yet): the op library's single ops, when one is loaded (FLAGOS_HEXAGON_OPLIB with PARTS)
+    return g_oplib_dev != nullptr && !d->model_seen && !model_bound(*d) && oplib_match(*g_oplib_dev, op, d) != nullptr;
 }
 
 void * rt_plan_create(void *) {
@@ -2809,13 +2848,16 @@ bool rt_plan_build(void * p, void * plan_opaque, ggml_cgraph * g, bool, flagos_c
     auto *           plan = static_cast<hexagon_plan *>(plan_opaque);
     const int        n    = ggml_graph_n_nodes(g);
     *plan                 = {};  // a rebuild replaces the whole plan (one device alternates graph kinds)
-    if (d->oplib) {  // one launch per node; every node must have its program
+    // one launch per node; every node must have its program: an op library device, or a model device no model uses
+    // yet with the op library in its own session
+    const hexagon_device * od = d->oplib ? d : (g_oplib_dev != nullptr && !d->model_seen && !model_bound(*d) ? g_oplib_dev : nullptr);
+    if (od != nullptr) {
         for (int i = 0; i < n; ++i) {
             ggml_tensor * t = ggml_graph_node(g, i);
             if (ggml_op_is_empty(t->op) || ggml_is_empty(t)) {
                 continue;
             }
-            const oplib_prog * pr = oplib_match(*d, t);
+            const oplib_prog * pr = oplib_match(*od, t, d);
             if (pr == nullptr) {
                 GGML_LOG_ERROR("FlagOS Hexagon:%d: no op library program for %s (%s)\n", d->index, t->name,
                                ggml_op_desc(t));
@@ -3140,6 +3182,26 @@ bool hexagon_probe_impl(ggml_backend_reg_t owner_reg) {
     g_count = count;
     if (!parts.empty() && !resolve_shared_weights()) {
         return false;
+    }
+    if (!parts.empty() && oplib != nullptr && *oplib != '\0') {
+        hexagon_device * od = count < HEXAGON_MAX_DEVICES ? &g_devices[count] : nullptr;
+        int              loader = 0;
+        if (od != nullptr) {
+            od->index   = count;
+            od->dsp     = true;
+            od->oplib   = true;
+            od->library = std::string(oplib) + "/libflagmega_oplib.so";
+        }
+        if (od == nullptr || g_fmh.open(count, od->library.c_str(), HEXAGON_STACK_BYTES, &loader) != 0) {
+            GGML_LOG_WARN("FlagOS Hexagon: no session for the op library %s (loader %d): the model devices run no "
+                          "single ops\n", oplib, loader);
+        } else if (!oplib_load(*od, oplib)) {
+            g_fmh.close(count);
+        } else {
+            g_oplib_dev = od;
+            GGML_LOG_INFO("FlagOS Hexagon: op library %s in session %d: a model device runs its single ops while no "
+                          "model uses the device\n", oplib, count);
+        }
     }
     GGML_LOG_INFO("FlagOS Hexagon: %d device(s), %s\n", count, dsp ? "cDSP sessions (FlagMega host library)" : "host memory");
     return true;
