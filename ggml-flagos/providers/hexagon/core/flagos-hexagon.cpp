@@ -35,6 +35,13 @@
 #include "ggml-impl.h"
 #include "ggml.h"
 
+#if defined(__has_include)
+#    if __has_include(<flagmega_rt.h>)
+#        include <flagmega_rt.h>  // FlagMega's runtime C API: its types, and the entry points' signatures checked below
+#        define FLAGOS_HEXAGON_HAVE_FMR_H 1
+#    endif
+#endif
+
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -50,6 +57,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -83,7 +91,21 @@ struct fmh_api {
 
 // libflagmega_rt.so (FlagMega's runtime C API, flagmega_rt.h): FlagMega's runtime policies and the reader of its
 // ggml export, one implementation that FlagMega's own backend uses too. Version 1: the prefill chunk planner; 2: the
-// KV position fields; 3: the export (manifest) reader, the weight CRC, the library check. These mirror the header.
+// KV position fields; 3: the export (manifest) reader, the weight CRC, the library check. Types from the header when
+// it is on the include path (FLAGMEGA_RT_INCLUDE_DIR), the entry points checked against it at compile time.
+#ifdef FLAGOS_HEXAGON_HAVE_FMR_H
+using ::fmr_arg;
+using ::fmr_chunk;
+using ::fmr_derived;
+using ::fmr_manifest;
+using ::fmr_manifest_info;
+using ::fmr_prefill_program;
+using ::fmr_program;
+using ::fmr_weight;
+constexpr int FMR_API = FMR_API_VERSION;
+#else
+// Without the header (FLAGMEGA_RT_INCLUDE_DIR unset): a copy of its version 3 types. Build with the header to have
+// the compiler check them.
 struct fmr_prefill_program {
     int    rows;
     double cost;
@@ -124,6 +146,7 @@ struct fmr_arg {
     int64_t      init_offset;
 };
 constexpr int FMR_API = 3;
+#endif
 struct fmr_api {
     void * handle = nullptr;
     int (*api_version)(void) = nullptr;
@@ -140,6 +163,26 @@ struct fmr_api {
     uint32_t (*weight_crc)(const void *, uint64_t)                               = nullptr;
     int (*manifest_check_library)(const fmr_manifest *, const char *, char *, size_t) = nullptr;
 };
+#ifdef FLAGOS_HEXAGON_HAVE_FMR_H
+#    define FMR_SAME(field, fn)                                                                    \
+        static_assert(std::is_same<decltype(fmr_api::field), decltype(&::fn)>::value,             \
+                      "flagmega_rt.h: " #fn " has another signature than the provider's fmr_api::" #field)
+FMR_SAME(api_version, fmr_api_version);
+FMR_SAME(plan_prefill, fmr_plan_prefill);
+FMR_SAME(kv_set_length, fmr_kv_set_length);
+FMR_SAME(manifest_open, fmr_manifest_open);
+FMR_SAME(manifest_close, fmr_manifest_close);
+FMR_SAME(manifest_get_info, fmr_manifest_get_info);
+FMR_SAME(manifest_chunk, fmr_manifest_chunk);
+FMR_SAME(manifest_weight, fmr_manifest_weight);
+FMR_SAME(manifest_derived, fmr_manifest_derived);
+FMR_SAME(manifest_program, fmr_manifest_program);
+FMR_SAME(manifest_arg, fmr_manifest_arg);
+FMR_SAME(weight_crc, fmr_weight_crc);
+FMR_SAME(manifest_check_library, fmr_manifest_check_library);
+#    undef FMR_SAME
+static_assert(FMR_PLAN_MEASURED == 1u && FMR_PLAN_PADDING == 2u && FMR_PLAN_LOGITS == 4u, "flagmega_rt.h plan flags");
+#endif
 
 struct hexagon_buffer {
     void * base    = nullptr;
@@ -234,6 +277,9 @@ struct hexagon_device {
     int64_t                    capacity        = 0;  // the programs' KV capacity: no (padded) chunk passes it
     int                        kv_blocks       = 0;  // block_table entries (its buffer may be page-rounded)
     bool                       weights_checked = false;
+    // llama.cpp's weight buffer selection asked this device about one of its part's weights: the model is being
+    // loaded onto it (a dry run without allocation too: common_fit's memory probe). Kept for the process.
+    bool                       model_seen      = false;
     struct manifest_arg {
         std::string name, kind, role;  // role: a state's <state type>.<field> (FlagMega's), else -
         size_t      nbytes   = 0;
@@ -2308,10 +2354,63 @@ enum flagos_core_status rt_stream_synchronize(void *, void *) {
     return FLAGOS_CORE_STATUS_SUCCESS;
 }
 
-// A device claims every op: the scheduler then hands it its whole layer range as one graph, and plan_build refuses
-// (fail-closed) a graph its FlagMega programs do not cover.
-bool rt_supports_op(void * p, const ggml_tensor *) {
-    return !dev_of(p)->programs.empty();
+// The device's FlagMega part is bound to a loaded model: ggml allocated (placed) its weights, or, without placement,
+// llama.cpp's loader wrote them into the part's rdata.
+bool model_bound(const hexagon_device & d) {
+    for (const auto & c : d.chunks) {
+        if (c.weights && c.buf.base != nullptr) {
+            return true;
+        }
+    }
+    for (const auto & kv : d.slots) {
+        if (kv.second.filled > 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// A weight of any FlagMega part, by GGUF name (a size mismatch is refused, with its reason, at placement).
+bool part_weight(const ggml_tensor * t) {
+    while (t != nullptr && t->view_src != nullptr) {
+        t = t->view_src;
+    }
+    if (t == nullptr || t->name[0] == '\0') {
+        return false;
+    }
+    for (int i = 0; i < g_count; ++i) {
+        if (g_devices[i].slots.count(t->name) != 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The support contract. The device runs whole graphs of the model its FlagMega part was built from, nothing else:
+//  - an op reading one of the parts' weights: yes. llama.cpp's weight buffer selection asks with such ops, a yes puts
+//    the weight on the device (placement then checks the model and the layer split, with its reasons), and from then
+//    on the device is loading that model (model_seen).
+//  - the model loaded or being loaded (model_seen, or its weights placed): every op. The scheduler then hands the
+//    device its whole layer range as one graph, and plan_build refuses (fail-closed) a graph the part's programs do
+//    not cover. Every op also in a dry run (common_fit): its KV and state views sit in the device's buffers, and the
+//    scheduler aborts on a tensor in a buffer whose device refuses its op.
+//  - any other op (no model: test-backend-ops, another model's graph): no. Claiming it would hand the device a graph
+//    it cannot run (test-backend-ops before this contract: every case claimed, every case failed).
+bool rt_supports_op(void * p, const ggml_tensor * op) {
+    hexagon_device * d = dev_of(p);
+    if (d->programs.empty()) {
+        return false;
+    }
+    if (d->model_seen || model_bound(*d)) {
+        return true;
+    }
+    for (int i = 0; i < GGML_MAX_SRC; ++i) {
+        if (part_weight(op->src[i])) {
+            d->model_seen = true;
+            return true;
+        }
+    }
+    return false;
 }
 
 void * rt_plan_create(void *) {
