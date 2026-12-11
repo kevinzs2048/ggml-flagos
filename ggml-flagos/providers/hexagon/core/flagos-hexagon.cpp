@@ -43,6 +43,7 @@
 #endif
 
 #include <dlfcn.h>
+#include <strings.h>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -194,6 +195,26 @@ struct hexagon_buffer {
 
 struct hexagon_device;
 
+// FLAGOS_HEXAGON_OPLIB: a FlagMega op library (FlagMega's scripts/hexagon_provider/build_oplib.py): single-op programs
+// compiled ahead of time, each for one ggml op at one shape (FlagMega bakes shapes into its kernels). oplib.txt, one
+// record per program: "program <id> <ggml op> <types> <ne...> <eps|-> <dir>", then its launch arguments in order,
+// "arg <name> <kind> <bytes|-> [<initial bytes file>]": kinds x/z/t/ids/w/y are the op's tensors, g an all-ones RMS
+// weight (ggml's RMS_NORM has none), rdata/scratch the program's own pools. The device claims exactly these ops.
+struct oplib_arg {
+    std::string    name, kind, file;
+    size_t         bytes = 0;
+    hexagon_buffer buf;  // g, rdata, scratch
+};
+struct oplib_prog {
+    unsigned               id = 0;
+    std::string            op;
+    std::vector<std::string> types;
+    std::vector<int64_t>   ne;
+    bool                   has_eps = false;
+    float                  eps     = 0.0f;
+    std::vector<oplib_arg> args;
+};
+
 struct hexagon_plan {
     ggml_cgraph *    graph   = nullptr;
     int              n_nodes = 0;
@@ -208,6 +229,7 @@ struct hexagon_plan {
     ggml_tensor * embd   = nullptr;  // token_embd when the graph starts at the token ids (GET_ROWS)
     int64_t       n_tokens = 0;
     std::vector<const ggml_tensor *> kv_idx;  // the KV write indices (SET_ROWS into cache_k/v): checked per call
+    std::vector<std::pair<const oplib_prog *, ggml_tensor *>> oplib_steps;  // op library: one launch per node
 };
 
 // One launch argument of a FlagMega program (the manifest's arg records).
@@ -280,6 +302,8 @@ struct hexagon_device {
     // llama.cpp's weight buffer selection asked this device about one of its part's weights: the model is being
     // loaded onto it (a dry run without allocation too: common_fit's memory probe). Kept for the process.
     bool                       model_seen      = false;
+    bool                       oplib           = false;  // an op library device (FLAGOS_HEXAGON_OPLIB), no model
+    std::vector<oplib_prog>    oplib_progs;
     struct manifest_arg {
         std::string name, kind, role;  // role: a state's <state type>.<field> (FlagMega's), else -
         size_t      nbytes   = 0;
@@ -344,6 +368,9 @@ std::string        g_seq_lens, g_slot_mapping, g_block_table;  // the KV state's
 // logits of llama.cpp's output rows of the last call, in output order (g_logits_rows rows of g_logits_row_bytes).
 std::vector<char> g_logits;
 int64_t           g_logits_rows = 0;
+// The provider's own ggml buffers by base address: an op library launch passes a tensor as (its buffer's dmabuf fd,
+// the tensor's offset in it).
+std::map<const char *, hexagon_buffer *> g_live;
 size_t            g_logits_row_bytes = 0;
 
 // A program's logits rows: 1 (the head reads the chunk's last valid row: a decode program or a last_logits prefill
@@ -744,6 +771,7 @@ enum flagos_core_status rt_buffer_alloc(void * p, void *, size_t size, void ** o
         }
     }
     d->allocated += size;
+    g_live[static_cast<const char *>(b->base)] = b;
     if (g_trace) {
         GGML_LOG_INFO("FlagOS Hexagon:%d: buffer %zu MiB (%s), device total %zu MiB\n", d->index, size >> 20,
                       b->fd >= 0 ? "dmabuf" : "host", d->allocated >> 20);
@@ -758,6 +786,7 @@ void rt_buffer_free(void * p, void * buf) {
     if (b == nullptr) {
         return;
     }
+    g_live.erase(static_cast<const char *>(b->base));
     for (int i = 0; i < g_count; ++i) {  // a placed weight chunk: the part no longer has it
         for (auto & c : g_devices[i].chunks) {
             if (c.weights && c.buf.base == b->base) {
@@ -881,29 +910,33 @@ uint32_t rt_tensor_layout(void * p, const ggml_tensor * t) {
 }
 
 // A FlagMega state tensor takes the whole per-layer slot of FlagMega's state.
+// Why llama.cpp's KV or GDN state tensor t (state kind k, FlagMega's bytes per layer `slot`) cannot be FlagMega's
+// state; empty when it can.
+std::string state_refusal(const hexagon_device * d, const ggml_tensor * t, int k, size_t slot) {
+    char msg[512] = {};
+    if ((k == 1 || k == 2) && ggml_nbytes(t) != slot) {
+        std::snprintf(msg, sizeof(msg), "FlagOS Hexagon:%d: %s is %zu bytes but FlagMega holds %zu per layer: FlagMega "
+                      "keeps one sequence; run with -np 1 (n_seq_max 1)", d->index, t->name, ggml_nbytes(t), slot);
+    } else if (k == 0 && ggml_nbytes(t) > slot) {
+        std::snprintf(msg, sizeof(msg), "FlagOS Hexagon:%d: %s is %zu bytes but FlagMega's KV holds %zu per layer: at "
+                      "most %zu cells (the build's context); run with -c <= %zu", d->index, t->name, ggml_nbytes(t),
+                      slot, slot / size_t(t->nb[1]), slot / size_t(t->nb[1]));
+    } else if (k == 0 && (t->ne[2] != 1 || t->type != GGML_TYPE_F16)) {
+        std::snprintf(msg, sizeof(msg), "FlagOS Hexagon:%d: %s is %s with %lld stream(s): FlagMega's KV is one F16 "
+                      "stream (-ctk f16 -ctv f16, one sequence)", d->index, t->name, ggml_type_name(t->type),
+                      (long long) t->ne[2]);
+    }
+    return msg;
+}
+
+// A state tensor FlagMega cannot hold (state_refusal) keeps its plain size here: this callback has no error path,
+// and placement (rt_place_tensors) refuses it with the reason, which fails llama.cpp's allocation cleanly.
 size_t rt_tensor_alloc_size(void * p, const ggml_tensor * t) {
     const hexagon_device * d = dev_of(p);
     size_t     slot = 0;
     const int  k    = state_tensor(d, t, nullptr, &slot);
-    if (k == 1 || k == 2) {
-        if (ggml_nbytes(t) != slot) {
-            GGML_ABORT("FlagOS Hexagon:%d: %s is %zu bytes but FlagMega holds %zu per layer: FlagMega keeps one "
-                       "sequence; run with -np 1 (n_seq_max 1)", d->index, t->name, ggml_nbytes(t), slot);
-        }
+    if (k >= 0 && k <= 2 && state_refusal(d, t, k, slot).empty()) {
         return slot;
-    }
-    if (k == 0) {
-        const size_t slab = slot;
-        if (ggml_nbytes(t) > slab) {
-            GGML_ABORT("FlagOS Hexagon:%d: %s is %zu bytes but FlagMega's KV holds %zu per layer: at most %zu cells "
-                       "(the build's context); run with -c <= %zu", d->index, t->name, ggml_nbytes(t), slab,
-                       slab / size_t(t->nb[1]), slab / size_t(t->nb[1]));
-        }
-        if (t->ne[2] != 1 || t->type != GGML_TYPE_F16) {
-            GGML_ABORT("FlagOS Hexagon:%d: %s: FlagMega's KV is one F16 stream (n_stream 1, -ctk/-ctv f16)", d->index,
-                       t->name);
-        }
-        return slab;
     }
     return ggml_nbytes(t);
 }
@@ -1057,9 +1090,17 @@ enum flagos_core_status rt_place_tensors(void * p, ggml_tensor * const * tensors
     out->offset_of.assign(size_t(n), 0);
     int state_chunk[3] = { -1, -1, -1 };
     for (int i = 0; i < n; ++i) {
-        size_t    off = 0;
-        const int sk  = state_tensor(d, tensors[i], &off);
+        size_t    off  = 0;
+        size_t    slot = 0;
+        const int sk   = state_tensor(d, tensors[i], &off, &slot);
         if (sk >= 0) {
+            const std::string why = state_refusal(d, tensors[i], sk, slot);
+            if (!why.empty()) {
+                if (out->for_allocation) {
+                    GGML_LOG_ERROR("%s\n", why.c_str());
+                }
+                return FLAGOS_CORE_STATUS_INVALID_ARGUMENT;
+            }
             const hexagon_buffer * b = state_buffer(*d, PLACED_STATES_NAME(sk));
             if (b->base != nullptr) {
                 GGML_LOG_ERROR("FlagOS Hexagon:%d: %s: %s placed already\n", d->index, tensors[i]->name, PLACED_STATES_NAME(sk));
@@ -2354,6 +2395,246 @@ enum flagos_core_status rt_stream_synchronize(void *, void *) {
     return FLAGOS_CORE_STATUS_SUCCESS;
 }
 
+//
+// Op library (FLAGOS_HEXAGON_OPLIB)
+//
+
+bool oplib_load(hexagon_device & d, const std::string & dir) {
+    FILE * f = std::fopen((dir + "/oplib.txt").c_str(), "r");
+    if (f == nullptr) {
+        GGML_LOG_ERROR("FlagOS Hexagon:%d: %s/oplib.txt: cannot open\n", d.index, dir.c_str());
+        return false;
+    }
+    char line[1024];
+    bool ok = true;
+    while (ok && std::fgets(line, sizeof(line), f) != nullptr) {
+        std::vector<std::string> w;
+        for (char * tok = std::strtok(line, " \t\r\n"); tok != nullptr; tok = std::strtok(nullptr, " \t\r\n")) {
+            w.emplace_back(tok);
+        }
+        if (w.empty()) {
+            continue;
+        }
+        if (w[0] == "program" && w.size() >= 6) {
+            oplib_prog pr;
+            pr.id = unsigned(std::strtoul(w[1].c_str(), nullptr, 10));
+            pr.op = w[2];
+            for (const std::string & t : split_list(w[3].c_str())) {
+                pr.types.push_back(t);
+            }
+            for (size_t i = 4; i + 2 < w.size(); ++i) {
+                pr.ne.push_back(std::strtoll(w[i].c_str(), nullptr, 10));
+            }
+            const std::string & eps = w[w.size() - 2];
+            pr.has_eps              = eps != "-";
+            pr.eps                  = pr.has_eps ? std::strtof(eps.c_str(), nullptr) : 0.0f;
+            d.oplib_progs.push_back(pr);
+        } else if (w[0] == "arg" && w.size() >= 4 && !d.oplib_progs.empty()) {
+            oplib_arg a;
+            a.name  = w[1];
+            a.kind  = w[2];
+            a.bytes = w[3] == "-" ? 0 : size_t(std::strtoull(w[3].c_str(), nullptr, 10));
+            a.file  = w.size() >= 5 ? dir + "/" + w[4] : std::string();
+            d.oplib_progs.back().args.push_back(a);
+        } else {
+            GGML_LOG_ERROR("FlagOS Hexagon:%d: oplib.txt: unknown record %s\n", d.index, w[0].c_str());
+            ok = false;
+        }
+    }
+    std::fclose(f);
+    for (oplib_prog & pr : d.oplib_progs) {
+        for (oplib_arg & a : pr.args) {
+            size_t bytes = a.bytes;
+            if (a.kind == "g") {
+                bytes = size_t(pr.ne.empty() ? 0 : pr.ne[0]) * sizeof(float);
+            } else if (a.kind != "rdata" && a.kind != "scratch") {
+                continue;
+            }
+            if (!ok || bytes == 0) {
+                ok = ok && bytes != 0;
+                break;
+            }
+            a.buf.size = (bytes + 4095) & ~size_t(4095);
+            if (fmh_alloc_once(d.index, a.buf.size, &a.buf.fd, &a.buf.base) != 0) {
+                GGML_LOG_ERROR("FlagOS Hexagon:%d: op library program %u: %s of %zu bytes failed\n", d.index, pr.id,
+                               a.name.c_str(), a.buf.size);
+                ok = false;
+                break;
+            }
+            d.allocated += a.buf.size;
+            std::memset(a.buf.base, 0, a.buf.size);
+            if (a.kind == "g") {
+                for (size_t i = 0; i < bytes / sizeof(float); ++i) {
+                    static_cast<float *>(a.buf.base)[i] = 1.0f;
+                }
+            } else if (!a.file.empty()) {
+                FILE * rf = std::fopen(a.file.c_str(), "rb");
+                const size_t got = rf != nullptr ? std::fread(a.buf.base, 1, bytes, rf) : 0;
+                if (rf != nullptr) {
+                    std::fclose(rf);
+                }
+                if (got != bytes) {
+                    GGML_LOG_ERROR("FlagOS Hexagon:%d: %s: %zu of %zu bytes\n", d.index, a.file.c_str(), got, bytes);
+                    ok = false;
+                    break;
+                }
+            }
+        }
+    }
+    if (ok) {
+        GGML_LOG_INFO("FlagOS Hexagon:%d: op library %s: %zu programs\n", d.index, dir.c_str(), d.oplib_progs.size());
+    }
+    return ok && !d.oplib_progs.empty();
+}
+
+bool oplib_type_is(const std::string & name, ggml_type t) {
+    return strcasecmp(name.c_str(), ggml_type_name(t)) == 0;
+}
+
+bool oplib_ne_is(const ggml_tensor * t, std::initializer_list<int64_t> ne) {
+    int i = 0;
+    for (int64_t n : ne) {
+        if (t->ne[i++] != n) {
+            return false;
+        }
+    }
+    for (; i < GGML_MAX_DIMS; ++i) {
+        if (t->ne[i] != 1) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// A tensor an op library program can take: contiguous, and in one of this provider's dmabufs once allocated.
+bool oplib_tensor_ok(const hexagon_device & d, const ggml_tensor * t) {
+    if (t == nullptr || !ggml_is_contiguous(t)) {
+        return false;
+    }
+    const ggml_backend_buffer_t b = t->view_src != nullptr ? t->view_src->buffer : t->buffer;
+    return b == nullptr || b->buft == &d.core_dev.buffer_type;
+}
+
+// The program for exactly this op (type, shape, eps; no broadcast, no views across buffers), else nullptr.
+const oplib_prog * oplib_match(const hexagon_device & d, const ggml_tensor * op) {
+    const ggml_tensor * a = op->src[0];
+    const ggml_tensor * b = op->src[1];
+    if (a == nullptr || !oplib_tensor_ok(d, op) || !oplib_tensor_ok(d, a) || (b != nullptr && !oplib_tensor_ok(d, b))) {
+        return nullptr;
+    }
+    for (const oplib_prog & pr : d.oplib_progs) {
+        const auto & ne = pr.ne;
+        switch (op->op) {
+            case GGML_OP_RMS_NORM: {
+                float eps = 0.0f;
+                std::memcpy(&eps, op->op_params, sizeof(eps));
+                if (pr.op == "RMS_NORM" && ne.size() == 4 && pr.has_eps && eps == pr.eps && a->type == GGML_TYPE_F32 &&
+                    op->type == GGML_TYPE_F32 && oplib_ne_is(a, { ne[0], ne[1], ne[2], ne[3] })) {
+                    return &pr;
+                }
+                break;
+            }
+            case GGML_OP_UNARY:
+                if (ggml_get_unary_op(op) == GGML_UNARY_OP_SILU && pr.op == "UNARY_SILU" && ne.size() == 4 &&
+                    a->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                    oplib_ne_is(a, { ne[0], ne[1], ne[2], ne[3] })) {
+                    return &pr;
+                }
+                break;
+            case GGML_OP_ADD:
+            case GGML_OP_MUL:
+                if (pr.op == ggml_op_name(op->op) && ne.size() == 4 && b != nullptr && a->type == GGML_TYPE_F32 &&
+                    b->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                    oplib_ne_is(a, { ne[0], ne[1], ne[2], ne[3] }) && oplib_ne_is(b, { ne[0], ne[1], ne[2], ne[3] })) {
+                    return &pr;
+                }
+                break;
+            case GGML_OP_MUL_MAT:  // ne: m (weight rows), n (activation rows), k
+                if (pr.op == "MUL_MAT" && ne.size() == 3 && pr.types.size() == 2 && b != nullptr &&
+                    oplib_type_is(pr.types[0], a->type) && oplib_type_is(pr.types[1], b->type) &&
+                    op->type == GGML_TYPE_F32 && oplib_ne_is(a, { ne[2], ne[0] }) && oplib_ne_is(b, { ne[2], ne[1] })) {
+                    return &pr;
+                }
+                break;
+            case GGML_OP_GET_ROWS:  // ne: row length, rows, ids
+                if (pr.op == "GET_ROWS" && ne.size() == 3 && pr.types.size() == 2 && b != nullptr &&
+                    oplib_type_is(pr.types[0], a->type) && b->type == GGML_TYPE_I32 && op->type == GGML_TYPE_F32 &&
+                    oplib_ne_is(a, { ne[0], ne[1] }) && oplib_ne_is(b, { ne[2] })) {
+                    return &pr;
+                }
+                break;
+            default:
+                break;
+        }
+    }
+    return nullptr;
+}
+
+// (dmabuf fd, offset) of a tensor in one of the provider's buffers.
+bool oplib_locate(const ggml_tensor * t, int * fd, unsigned long long * off) {
+    const char * p  = static_cast<const char *>(t->data);
+    auto         it = g_live.upper_bound(p);
+    if (p == nullptr || it == g_live.begin()) {
+        return false;
+    }
+    --it;
+    const hexagon_buffer * b = it->second;
+    if (b->fd < 0 || p + ggml_nbytes(t) > it->first + b->size) {
+        return false;
+    }
+    *fd  = b->fd;
+    *off = (unsigned long long) (p - it->first);
+    return true;
+}
+
+enum flagos_core_status oplib_replay(hexagon_device & d, const hexagon_plan & plan) {
+    for (const auto & step : plan.oplib_steps) {
+        const oplib_prog * pr = step.first;
+        ggml_tensor *      op = step.second;
+        std::vector<int>                fds;
+        std::vector<unsigned long long> offsets;
+        for (const oplib_arg & a : pr->args) {
+            const ggml_tensor * t = nullptr;
+            const bool mm = op->op == GGML_OP_MUL_MAT;  // w = the weight (src0), x = the activations (src1)
+            if (a.kind == "y") {
+                t = op;
+            } else if (a.kind == "w" || a.kind == "t" || (a.kind == "x" && !mm)) {
+                t = op->src[0];
+            } else if (a.kind == "z" || a.kind == "ids" || (a.kind == "x" && mm)) {
+                t = op->src[1];
+            }
+            int                fd  = a.buf.fd;
+            unsigned long long off = 0;
+            if (t != nullptr && !oplib_locate(t, &fd, &off)) {
+                GGML_LOG_ERROR("FlagOS Hexagon:%d: %s (%s of program %u) is not in a cDSP buffer\n", d.index, t->name,
+                               a.name.c_str(), pr->id);
+                return FLAGOS_CORE_STATUS_FAILED;
+            }
+            if (fd < 0) {
+                GGML_LOG_ERROR("FlagOS Hexagon:%d: program %u argument %s (%s) has no buffer\n", d.index, pr->id,
+                               a.name.c_str(), a.kind.c_str());
+                return FLAGOS_CORE_STATUS_FAILED;
+            }
+            fds.push_back(fd);
+            offsets.push_back(off);
+        }
+        int                entry   = 0;
+        unsigned long long dsp_us  = 0;
+        double             host_us = 0;
+        const int rc = g_fmh.launch_program(d.index, pr->id, int(fds.size()), fds.data(), offsets.data(), &entry,
+                                            &dsp_us, &host_us);
+        if (rc != 0 || entry != 0) {
+            GGML_LOG_ERROR("FlagOS Hexagon:%d: op library program %u (%s) launch failed (rc %d, entry %d)\n", d.index,
+                           pr->id, pr->op.c_str(), rc, entry);
+            return FLAGOS_CORE_STATUS_FAILED;
+        }
+        if (g_trace) {
+            GGML_LOG_INFO("FlagOS Hexagon:%d: %s -> program %u, DSP %llu us\n", d.index, op->name, pr->id, dsp_us);
+        }
+    }
+    return FLAGOS_CORE_STATUS_SUCCESS;
+}
+
 // The device's FlagMega part is bound to a loaded model: ggml allocated (placed) its weights, or, without placement,
 // llama.cpp's loader wrote them into the part's rdata.
 bool model_bound(const hexagon_device & d) {
@@ -2370,12 +2651,14 @@ bool model_bound(const hexagon_device & d) {
     return false;
 }
 
-// A weight of any FlagMega part, by GGUF name (a size mismatch is refused, with its reason, at placement).
-bool part_weight(const ggml_tensor * t) {
+// A weight of any FlagMega part, by GGUF name (a size mismatch is refused, with its reason, at placement), that is
+// or would be in this device's buffers: llama.cpp's weight buffer selection asks with the weight in a buffer of the
+// candidate type. A part weight llama.cpp keeps elsewhere (-ngl 0: in host memory) is not the device's.
+bool part_weight(const hexagon_device & d, const ggml_tensor * t) {
     while (t != nullptr && t->view_src != nullptr) {
         t = t->view_src;
     }
-    if (t == nullptr || t->name[0] == '\0') {
+    if (t == nullptr || t->name[0] == '\0' || (t->buffer != nullptr && t->buffer->buft != &d.core_dev.buffer_type)) {
         return false;
     }
     for (int i = 0; i < g_count; ++i) {
@@ -2398,6 +2681,9 @@ bool part_weight(const ggml_tensor * t) {
 //    it cannot run (test-backend-ops before this contract: every case claimed, every case failed).
 bool rt_supports_op(void * p, const ggml_tensor * op) {
     hexagon_device * d = dev_of(p);
+    if (d->oplib) {  // an op library device: exactly the ops it has a program for
+        return oplib_match(*d, op) != nullptr;
+    }
     if (d->programs.empty()) {
         return false;
     }
@@ -2405,7 +2691,7 @@ bool rt_supports_op(void * p, const ggml_tensor * op) {
         return true;
     }
     for (int i = 0; i < GGML_MAX_SRC; ++i) {
-        if (part_weight(op->src[i])) {
+        if (part_weight(*d, op->src[i])) {
             d->model_seen = true;
             return true;
         }
@@ -2430,6 +2716,28 @@ bool rt_plan_build(void * p, void * plan_opaque, ggml_cgraph * g, bool, flagos_c
     auto *           plan = static_cast<hexagon_plan *>(plan_opaque);
     const int        n    = ggml_graph_n_nodes(g);
     *plan                 = {};  // a rebuild replaces the whole plan (one device alternates graph kinds)
+    if (d->oplib) {  // one launch per node; every node must have its program
+        for (int i = 0; i < n; ++i) {
+            ggml_tensor * t = ggml_graph_node(g, i);
+            if (ggml_op_is_empty(t->op) || ggml_is_empty(t)) {
+                continue;
+            }
+            const oplib_prog * pr = oplib_match(*d, t);
+            if (pr == nullptr) {
+                GGML_LOG_ERROR("FlagOS Hexagon:%d: no op library program for %s (%s)\n", d->index, t->name,
+                               ggml_op_desc(t));
+                return false;
+            }
+            plan->oplib_steps.emplace_back(pr, t);
+        }
+        plan->graph         = g;
+        plan->n_nodes       = n;
+        plan->device        = d;
+        out->n_steps        = plan->oplib_steps.empty() ? 0 : 1;
+        out->workspace_size = 0;
+        out->has_names      = false;
+        return true;
+    }
     if (g_trace) {
         std::map<std::string, int> ops;
         int64_t                    n_tokens = 0;
@@ -2505,6 +2813,9 @@ enum flagos_core_status rt_replay(void *, void *, void * plan_opaque, size_t fir
     auto * plan = static_cast<hexagon_plan *>(plan_opaque);
     if (first != 0 || count == 0 || plan->graph == nullptr) {
         return FLAGOS_CORE_STATUS_SUCCESS;
+    }
+    if (!plan->oplib_steps.empty()) {
+        return oplib_replay(*plan->device, *plan);
     }
     if (plan->fm) {
         // TRACE: a replay's wall time and the time since the previous replay ended (llama.cpp's share between them).
@@ -2590,21 +2901,32 @@ bool hexagon_probe_impl(ggml_backend_reg_t owner_reg) {
     g_verify = env_on("FLAGOS_HEXAGON_VERIFY_RDATA");
     const std::vector<std::string> libs  = split_list(std::getenv("FLAGOS_HEXAGON_LIBS"));
     const std::vector<std::string> parts = split_list(std::getenv("FLAGOS_HEXAGON_PARTS"));
-    if (parts.empty()) {
-        GGML_LOG_INFO("FlagOS Hexagon: FLAGOS_HEXAGON_PARTS not set: no devices (each device runs a FlagMega part)\n");
+    const char * const             oplib = std::getenv("FLAGOS_HEXAGON_OPLIB");
+    std::vector<std::string>       oplib_libs;
+    if (parts.empty() && oplib != nullptr && *oplib != '\0') {
+        // One device, one session, running the op library's single-op programs (no model).
+        count      = 1;
+        oplib_libs = { std::string(oplib) + "/libflagmega_oplib.so" };
+        if (!fmh_load()) {
+            GGML_LOG_WARN("FlagOS Hexagon: the FlagMega host library lacks a required symbol\n");
+            return false;
+        }
+    } else if (parts.empty()) {
+        GGML_LOG_INFO("FlagOS Hexagon: neither FLAGOS_HEXAGON_PARTS (FlagMega model parts) nor FLAGOS_HEXAGON_OPLIB "
+                      "(a FlagMega op library) set: no devices\n");
         return false;
     }
-    if ((int) parts.size() != count) {
+    if (oplib_libs.empty() && (int) parts.size() != count) {
         GGML_LOG_WARN("FlagOS Hexagon: FLAGOS_HEXAGON_PARTS lists %zu parts for %d devices\n", parts.size(), count);
         return false;
     }
-    const bool                     dsp  = !libs.empty();
+    const bool                     dsp  = !libs.empty() || !oplib_libs.empty();
     if (!parts.empty() && !dsp) {
         GGML_LOG_WARN("FlagOS Hexagon: FLAGOS_HEXAGON_PARTS needs FLAGOS_HEXAGON_LIBS (FlagMega runs on the cDSP)\n");
         return false;
     }
     g_place = !parts.empty();
-    if (dsp) {
+    if (dsp && oplib_libs.empty()) {
         if ((int) libs.size() != count) {
             GGML_LOG_WARN("FlagOS Hexagon: FLAGOS_HEXAGON_LIBS lists %zu libraries for %d devices\n", libs.size(), count);
             return false;
@@ -2623,7 +2945,7 @@ bool hexagon_probe_impl(ggml_backend_reg_t owner_reg) {
         d.index            = i;
         d.dsp              = dsp;
         if (dsp) {
-            d.library  = libs[i];
+            d.library  = oplib_libs.empty() ? libs[i] : oplib_libs[0];
             int loader = 0;
             const int rc = g_fmh.open(i, d.library.c_str(), HEXAGON_STACK_BYTES, &loader);
             if (rc != 0) {
@@ -2634,6 +2956,13 @@ bool hexagon_probe_impl(ggml_backend_reg_t owner_reg) {
                 for (int j = 0; j < i; ++j) {
                     g_fmh.close(j);
                 }
+                return false;
+            }
+        }
+        if (!oplib_libs.empty()) {
+            d.oplib = true;
+            if (!oplib_load(d, oplib)) {
+                g_fmh.close(i);
                 return false;
             }
         }
@@ -2648,7 +2977,9 @@ bool hexagon_probe_impl(ggml_backend_reg_t owner_reg) {
         }
         flagos_core_device_context & cd = d.core_dev;
         cd.name                         = "FlagOS:Hexagon:" + std::to_string(i);
-        cd.description                  = dsp ? "Qualcomm Hexagon cDSP session (FlagMega)" : "Hexagon provider, host memory";
+        cd.description                  = d.oplib ? "Qualcomm Hexagon cDSP session (FlagMega op library)"
+                                          : dsp     ? "Qualcomm Hexagon cDSP session (FlagMega)"
+                                                    : "Hexagon provider, host memory";
         cd.buft_name                    = "FlagOS:Hexagon:" + std::to_string(i);
         cd.log_prefix                   = "FlagOS Hexagon";
         cd.ordinal                      = uint32_t(i);
