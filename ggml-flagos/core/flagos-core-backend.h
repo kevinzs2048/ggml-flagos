@@ -48,6 +48,7 @@ struct flagos_core_runtime_ops {
     // Required memory and buffer lifecycle
     enum flagos_core_status (*device_memory)(void * p, void * dev, size_t * free, size_t * total) = nullptr;
     enum flagos_core_status (*buffer_alloc)(void * p, void * dev, size_t size, void ** out)       = nullptr;
+    enum flagos_core_status (*buffer_alloc_weight)(void * p, void * dev, size_t size, void ** out) = nullptr;
     void                    (*buffer_free)(void * p, void * buf)                                  = nullptr;
     void *                  (*buffer_base)(void * p, void * buf)                                  = nullptr;
     enum flagos_core_status (*buffer_clear)(void * p, void * buf, uint8_t value, size_t size)     = nullptr;
@@ -106,6 +107,7 @@ struct flagos_core_device_context {
     uint32_t                   n_tiles          = 0;
     enum ggml_backend_dev_type dev_type         = GGML_BACKEND_DEVICE_TYPE_GPU;
     size_t                     buffer_alignment = 64;
+    size_t                     max_buffer_size  = 0;  // 0 => SIZE_MAX; non-zero caps per-allocation buffer size
     ggml_guid                  backend_guid     = {};
     flagos_core_memory_caps    mem_caps;
     flagos_core_exec_caps      exec_caps;

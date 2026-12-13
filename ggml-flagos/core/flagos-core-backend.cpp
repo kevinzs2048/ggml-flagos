@@ -1,5 +1,6 @@
 #include "flagos-core-backend.h"
 
+#include "ggml-alloc.h"
 #include "ggml-impl.h"
 
 #include <chrono>
@@ -313,10 +314,13 @@ const char * core_buffer_type_name(ggml_backend_buffer_type_t buft) {
     return static_cast<flagos_core_device_context *>(buft->context)->buft_name.c_str();
 }
 
-ggml_backend_buffer_t core_buffer_type_alloc(ggml_backend_buffer_type_t buft, size_t size) {
+ggml_backend_buffer_t core_buffer_type_alloc_impl(ggml_backend_buffer_type_t buft, size_t size, bool is_weight) {
     auto *                  dev    = static_cast<flagos_core_device_context *>(buft->context);
     void *                  buf    = nullptr;
-    enum flagos_core_status status = dev->ops.buffer_alloc(dev->provider_ctx, dev->plugin_dev, size, &buf);
+    enum flagos_core_status status =
+        (is_weight && dev->ops.buffer_alloc_weight != nullptr)
+            ? dev->ops.buffer_alloc_weight(dev->provider_ctx, dev->plugin_dev, size, &buf)
+            : dev->ops.buffer_alloc(dev->provider_ctx, dev->plugin_dev, size, &buf);
     if (status != FLAGOS_CORE_STATUS_SUCCESS || buf == nullptr) {
         log_status(dev, "alloc_buffer",
                    status != FLAGOS_CORE_STATUS_SUCCESS ? status : FLAGOS_CORE_STATUS_ALLOC_FAILED);
@@ -334,8 +338,97 @@ ggml_backend_buffer_t core_buffer_type_alloc(ggml_backend_buffer_type_t buft, si
     return ggml_backend_buffer_init(buft, iface, ctx, size);
 }
 
+ggml_backend_buffer_t core_buffer_type_alloc(ggml_backend_buffer_type_t buft, size_t size) {
+    return core_buffer_type_alloc_impl(buft, size, false);
+}
+
+ggml_backend_buffer_t core_buffer_type_alloc_n(ggml_backend_buffer_type_t buft, ggml_tensor ** tensors, int n_tensors) {
+    auto * dev = static_cast<flagos_core_device_context *>(buft->context);
+    if (n_tensors <= 0 || tensors == nullptr) {
+        return nullptr;
+    }
+    bool all_weights = (dev->ops.buffer_alloc_weight != nullptr);
+    for (int i = 0; i < n_tensors && all_weights; i++) {
+        const ggml_tensor * t = tensors[i];
+        if (t != nullptr && (t->op != GGML_OP_NONE || t->src[0] != nullptr)) {
+            all_weights = false;
+        }
+    }
+
+    const size_t alignment = ggml_backend_buft_get_alignment(buft);
+    const size_t max_size  = ggml_backend_buft_get_max_size(buft);
+
+    struct plan_item {
+        size_t size;
+        int    first;
+        int    last;
+    };
+    std::vector<plan_item> plan;
+    size_t cur_buf_size = 0;
+    int    first        = 0;
+    for (int i = 0; i < n_tensors; i++) {
+        size_t this_size = 0;
+        ggml_tensor * t  = tensors[i];
+        if (t->data == nullptr && t->view_src == nullptr) {
+            this_size = GGML_PAD(ggml_backend_buft_get_alloc_size(buft, t), alignment);
+        }
+        if (cur_buf_size > 0 && (cur_buf_size + this_size) > max_size) {
+            plan.push_back({ cur_buf_size, first, i });
+            cur_buf_size = this_size;
+            first        = i;
+        } else {
+            cur_buf_size += this_size;
+        }
+    }
+    if (cur_buf_size > 0) {
+        plan.push_back({ cur_buf_size, first, n_tensors });
+    }
+
+    std::vector<ggml_backend_buffer_t> buffers;
+    buffers.reserve(plan.size());
+    for (const auto & item : plan) {
+        ggml_backend_buffer_t buffer = core_buffer_type_alloc_impl(buft, item.size, all_weights);
+        if (buffer == nullptr) {
+            for (ggml_backend_buffer_t b : buffers) {
+                ggml_backend_buffer_free(b);
+            }
+            return nullptr;
+        }
+        ggml_tallocr tallocr = ggml_tallocr_new(buffer);
+        bool ok = true;
+        for (int j = item.first; j < item.last; j++) {
+            ggml_tensor * t = tensors[j];
+            if (t->data == nullptr) {
+                if (t->view_src == nullptr) {
+                    if (ggml_tallocr_alloc(&tallocr, t) != GGML_STATUS_SUCCESS) { ok = false; break; }
+                } else if (t->buffer == nullptr) {
+                    if (ggml_backend_view_init(t) != GGML_STATUS_SUCCESS) { ok = false; break; }
+                }
+            } else if (t->view_src != nullptr && t->buffer == nullptr) {
+                if (ggml_backend_view_init(t) != GGML_STATUS_SUCCESS) { ok = false; break; }
+            }
+        }
+        if (!ok) {
+            for (ggml_backend_buffer_t b : buffers) {
+                ggml_backend_buffer_free(b);
+            }
+            ggml_backend_buffer_free(buffer);
+            return nullptr;
+        }
+        buffers.push_back(buffer);
+    }
+    if (buffers.empty()) return nullptr;
+    if (buffers.size() == 1) return buffers[0];
+    return ggml_backend_multi_buffer_alloc_buffer(buffers.data(), buffers.size());
+}
+
 size_t core_buffer_type_alignment(ggml_backend_buffer_type_t buft) {
     return static_cast<flagos_core_device_context *>(buft->context)->buffer_alignment;
+}
+
+size_t core_buffer_type_max_size(ggml_backend_buffer_type_t buft) {
+    const size_t lim = static_cast<flagos_core_device_context *>(buft->context)->max_buffer_size;
+    return lim > 0 ? lim : SIZE_MAX;
 }
 
 size_t core_buffer_type_alloc_size(ggml_backend_buffer_type_t buft, const ggml_tensor * tensor) {
@@ -353,9 +446,9 @@ bool core_buffer_type_is_host(ggml_backend_buffer_type_t) {
 const ggml_backend_buffer_type_i g_core_buffer_type_iface = {
     /* .get_name         = */ core_buffer_type_name,
     /* .alloc_buffer     = */ core_buffer_type_alloc,
-    /* .alloc_buffer_n   = */ nullptr,
+    /* .alloc_buffer_n   = */ core_buffer_type_alloc_n,
     /* .get_alignment    = */ core_buffer_type_alignment,
-    /* .get_max_size     = */ nullptr,
+    /* .get_max_size     = */ core_buffer_type_max_size,
     /* .get_alloc_size   = */ core_buffer_type_alloc_size,
     /* .get_alloc_size_n = */ nullptr,
     /* .is_host          = */ core_buffer_type_is_host,
@@ -684,12 +777,6 @@ bool core_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     }
     if (!flagos_core_buffer_usable(op, &dctx->buffer_type, dctx->mem_caps.accepts_host_buffers)) {
         return false;
-    }
-    for (int i = 0; i < GGML_MAX_SRC; i++) {
-        if (op->src[i] != nullptr &&
-            !flagos_core_buffer_usable(op->src[i], &dctx->buffer_type, dctx->mem_caps.accepts_host_buffers)) {
-            return false;
-        }
     }
     return dctx->ops.supports_op(dctx->provider_ctx, op);
 }
