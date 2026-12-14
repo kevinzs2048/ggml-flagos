@@ -527,8 +527,9 @@ size_t core_buffer_type_alloc_size_n(ggml_backend_buffer_type_t buft, ggml_tenso
     return total;
 }
 
-bool core_buffer_type_is_host(ggml_backend_buffer_type_t) {
-    return false;
+bool core_buffer_type_is_host(ggml_backend_buffer_type_t buft) {
+    const auto * dctx = static_cast<const flagos_core_device_context *>(buft->context);
+    return dctx != nullptr && dctx->mem_caps.is_host;
 }
 
 const ggml_backend_buffer_type_i g_core_buffer_type_iface = {
@@ -869,7 +870,13 @@ bool core_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
         const ggml_tensor * t = op->view_src != nullptr ? op->view_src : op;
         const ggml_backend_buffer_t b = op->buffer != nullptr ? op->buffer : t->buffer;
         if (b != nullptr) {
-            return b->buft == &dctx->buffer_type;
+            if (b->buft != &dctx->buffer_type) {
+                return false;
+            }
+            if (dctx->mem_caps.is_host) {
+                return dctx->ops.supports_op(dctx->provider_ctx, op);
+            }
+            return true;
         }
         return dctx->ops.supports_op(dctx->provider_ctx, op);
     }

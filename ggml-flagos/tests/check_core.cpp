@@ -17,6 +17,12 @@
 #include <string>
 #include <vector>
 
+#if defined(_WIN32)
+#    include <malloc.h>
+static inline int setenv(const char * name, const char * val, int) { return _putenv_s(name, val); }
+static inline int unsetenv(const char * name) { return _putenv_s(name, ""); }
+#endif
+
 #if !defined(_WIN32)
 #    include <sys/mman.h>
 #    include <unistd.h>
@@ -115,7 +121,7 @@ enum flagos_core_status disc_buffer_alloc(void * p, void *, size_t size, void **
         return FLAGOS_CORE_STATUS_ALLOC_FAILED;
     }
 #else
-    void * addr = std::malloc(mapped);
+    void * addr = _aligned_malloc(mapped, page);
     if (addr == nullptr) {
         return FLAGOS_CORE_STATUS_ALLOC_FAILED;
     }
@@ -148,7 +154,7 @@ void disc_buffer_free(void * p, void * buf) {
         munmap(b->mapped_addr, b->mapped_size);
     }
 #else
-    std::free(b->mapped_addr);
+    _aligned_free(b->mapped_addr);
 #endif
     delete b;
 }
@@ -1130,7 +1136,12 @@ void test_graph_compute_sync_workspace_and_teardown() {
 
 void test_host_only_stats_and_loader_helpers() {
     // Host-only GGML_FLAGOS_STATS (n_tiles = 0, kernel_ns = nullptr) writes valid JSON without crashing.
+#if defined(_WIN32)
+    const char *      tmp  = std::getenv("TEMP");
+    const std::string path = std::string(tmp ? tmp : ".") + "\\flagos-check-core-stats.jsonl";
+#else
     const std::string path = "/tmp/flagos-check-core-stats.jsonl";
+#endif
     std::remove(path.c_str());
     {
         flagos_core_stats_file sf(path.c_str(), "FlagOS MockDiscrete");
@@ -1171,6 +1182,7 @@ void test_host_only_stats_and_loader_helpers() {
     const std::string sib_a = flagos_core_default_plugin_path("flagos-provider-spacemit");
     const std::string sib_b = flagos_core_default_plugin_path("flagos-provider-iluvatar");
     CHECK(sib_b_only == sib_b);
+#if !defined(_WIN32)
 #if defined(__APPLE__)
     const std::string want_suffix_a = "libflagos-provider-spacemit.dylib";
     const std::string want_suffix_b = "libflagos-provider-iluvatar.dylib";
@@ -1183,6 +1195,7 @@ void test_host_only_stats_and_loader_helpers() {
     CHECK(sib_b.size() >= want_suffix_b.size() &&
           sib_b.compare(sib_b.size() - want_suffix_b.size(), want_suffix_b.size(), want_suffix_b) == 0);
     CHECK(sib_a != sib_b);
+#endif
 
     // Missing library returns not_found; missing entry symbol in an existing binary returns no_entry.
     {

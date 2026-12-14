@@ -24,6 +24,7 @@ struct flagos_core_memory_caps {
     bool mmap_support         = false;  // ggml_backend_dev_props::caps.mmap_support
     bool buffer_from_host_ptr = false;  // ggml_backend_dev_props::caps.buffer_from_host_ptr
     bool accepts_host_buffers = false;  // supports_buft() and flagos_core_buffer_usable() host acceptance
+    bool is_host              = false;  // ggml_backend_buffer_type_i::is_host (CPU-accessible unified/dmabuf memory)
 };
 
 struct flagos_core_exec_caps {
