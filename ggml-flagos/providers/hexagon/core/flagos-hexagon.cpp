@@ -1538,12 +1538,30 @@ enum flagos_core_status rt_tensors_placed(void *, ggml_tensor * const *, int, vo
     return FLAGOS_CORE_STATUS_SUCCESS;
 }
 
-size_t rt_buffer_max_size(void *) {
-    static const size_t mb = [] {
-        const char * e = std::getenv("FLAGOS_HEXAGON_MAX_BUFFER_MB");
-        return size_t(e != nullptr ? std::atoi(e) : 512);
-    }();
-    return mb << 20;
+size_t rt_buffer_max_size(void * p) {
+    const char * e = std::getenv("FLAGOS_HEXAGON_MAX_BUFFER_MB");
+    if (e != nullptr) {
+        return size_t(std::atoi(e)) << 20;
+    }
+    size_t max_b = size_t(512) << 20;
+    auto scan = [&](const hexagon_device & d) {
+        for (const auto & c : d.chunks) {
+            if (c.hi > c.lo) {
+                const size_t sz = (c.hi - c.lo + ((size_t(1) << 20) - 1)) & ~((size_t(1) << 20) - 1);
+                if (sz > max_b) {
+                    max_b = sz;
+                }
+            }
+        }
+    };
+    if (p != nullptr) {
+        scan(*dev_of(p));
+    } else {
+        for (int i = 0; i < g_count; ++i) {
+            scan(g_devices[i]);
+        }
+    }
+    return max_b;
 }
 
 // <part>/assets/ggml (manifest.txt, init.bin, derived.bin): FlagMega's export of the part for ggml (python -m
