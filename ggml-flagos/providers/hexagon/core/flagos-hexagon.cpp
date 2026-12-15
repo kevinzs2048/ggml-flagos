@@ -2503,10 +2503,11 @@ bool fm_bind(hexagon_device & d, hexagon_plan & plan) {
     }
     // The last part computes the LM head: output_norm may be consumed in a derived form there (a FlagMega build
     // packed with source ranges declares only the GGUF tensors it keeps raw, rdata index v5).
-    const bool head = d.index == g_count - 1;
+    const bool head = d.index == g_count - 1 && !d.programs.empty() &&
+                      d.programs.front().args[d.programs.front().result].name == "logits";
     for (const std::string & name : used) {
         const int il = layer_of(name);
-        if (d.slots.count(name) == 0 && !(il >= 0 && il >= lo && il <= hi) && !(head && name == llama_name::OUTPUT_NORM)) {
+        if (d.slots.count(name) == 0 && !(il >= 0 && il >= lo && il <= hi) && !(head && is_output_weight(name.c_str()))) {
             extra.push_back(name);
         }
     }
