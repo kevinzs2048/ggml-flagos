@@ -2256,13 +2256,13 @@ bool load_programs(hexagon_device & d) {
         if (budget_b >= (size_t(64) << 20)) {
             for (size_t si = 0; si < d.subparts.size() && budget_b >= (size_t(64) << 20) && d.w8a8_arenas.size() < 32; ++si) {
                 const auto & sp = d.subparts[si];
-                const fm_program * pf = nullptr;
+                std::vector<const fm_program *> pfs;
                 for (const auto & pr : sp.programs) {
-                    if (pr.rows >= 128 && (pf == nullptr || pr.rows > pf->rows)) {
-                        pf = &pr;
+                    if (pr.rows >= 128) {
+                        pfs.push_back(&pr);
                     }
                 }
-                if (pf == nullptr) {
+                if (pfs.empty()) {
                     continue;
                 }
                 const size_t n_layers = std::max<size_t>(1, sp.attn_layers.size() + sp.gdn_layers.size());
@@ -2279,13 +2279,19 @@ bool load_programs(hexagon_device & d) {
                 }
                 g_fmh.set_host_access(d.index, slab.base, 0);
                 g_fmh.set_delayed(d.index, slab.base, 1);
-                const unsigned           prog_word = 0xFFFEu | ((pf->id + 1u) << 16);
-                const unsigned long long cap_arg   = static_cast<unsigned long long>(target_b);
-                int                      entry     = -1;
-                unsigned long long       dsp_us    = 0;
-                double                   hst_us    = 0.0;
-                const int                rc        = g_fmh.launch_program(d.index, prog_word, 1, &slab.fd, &cap_arg, &entry, &dsp_us, &hst_us);
-                if (rc != 0 || entry != 0) {
+                const unsigned long long cap_arg = static_cast<unsigned long long>(target_b);
+                bool bound_any = false;
+                for (const fm_program * pf : pfs) {
+                    const unsigned     prog_word = 0xFFFEu | ((pf->id + 1u) << 16);
+                    int                entry     = -1;
+                    unsigned long long dsp_us    = 0;
+                    double             hst_us    = 0.0;
+                    const int          rc        = g_fmh.launch_program(d.index, prog_word, 1, &slab.fd, &cap_arg, &entry, &dsp_us, &hst_us);
+                    if (rc == 0 && entry == 0) {
+                        bound_any = true;
+                    }
+                }
+                if (!bound_any) {
                     g_fmh.free(d.index, slab.base);
                     break;
                 }
@@ -2918,7 +2924,7 @@ enum flagos_core_status fm_warm(hexagon_device & d) {
             std::memset(in.buf.base, 0, in.nbytes);
             if (prog.ple_in >= 0) {
                 const fm_arg & ple = prog.args[prog.ple_in];
-                std::memset(ple.buf.base, 0, ple.nbytes);
+                std::memset(static_cast<char *>(ple.buf.base) + ple.buf_offset, 0, ple.nbytes);
             }
             for (int k = 0; k < 2 && warm_ok; ++k) {
                 const bool head = k == 0 && prog.args[prog.result].name == "logits";
