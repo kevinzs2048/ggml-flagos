@@ -447,6 +447,7 @@ struct hexagon_device {
     bool                       delayed_rdata = false;  // use FASTRPC_MAP_FD_DELAYED on weight chunks
     hexagon_buffer             shared_ws, shared_bld, shared_dummy_kv;
     hexagon_buffer             chain_hidden[2];        // ping-pong hidden between sub-parts
+    std::vector<hexagon_buffer> w8a8_arenas;           // optional delayed per-program dense W8A8 cache slabs (>=40 GiB hosts)
     // stage B: the part's FlagMega programs (aliases subparts[0].programs for single-part compatibility, or drives
     // chunk planning & costs across the whole chain).
     std::vector<fm_program>    programs;
@@ -2198,6 +2199,89 @@ bool load_programs(hexagon_device & d) {
         }
     }
     fm_reset(d);
+    // Optional selective dense-only W8A8 cache arena (delayed per-program slabs via 0xFFFE):
+    // Auto-enabled on >= 40 GiB hosts (e.g., 48 GB X2EE) with >= 4.5 GiB MCDM safety margin; 0 bytes on <= 32 GB hosts.
+    if (d.dsp && g_fmh.set_delayed != nullptr && !d.subparts.empty()) {
+        double host_ram_gb = 0.0;
+#if defined(_WIN32)
+        MEMORYSTATUSEX mst{};
+        mst.dwLength = sizeof(mst);
+        if (GlobalMemoryStatusEx(&mst)) {
+            host_ram_gb = double(mst.ullTotalPhys) / double(1ull << 30);
+        }
+#elif defined(_SC_PHYS_PAGES) && defined(_SC_PAGESIZE)
+        const long pages = sysconf(_SC_PHYS_PAGES);
+        const long psz   = sysconf(_SC_PAGESIZE);
+        if (pages > 0 && psz > 0) {
+            host_ram_gb = (double(pages) * double(psz)) / double(1ull << 30);
+        }
+#endif
+        const char * w8_env   = std::getenv("FLAGOS_HEXAGON_W8A8_CACHE_MB");
+        const bool   explicit_off = (w8_env != nullptr && std::strcmp(w8_env, "0") == 0);
+        size_t       budget_b = 0;
+        if (!explicit_off) {
+            if (w8_env != nullptr && *w8_env != '\0') {
+                const long long mb = std::atoll(w8_env);
+                if (mb > 0) {
+                    budget_b = size_t(mb) << 20;
+                }
+            } else if (host_ram_gb >= 40.0) {
+                const double cap_gib = std::min(host_ram_gb * 0.62, 27.5);
+                const size_t cap_b   = size_t(cap_gib * double(1ull << 30));
+                const size_t used_b  = d.rdata_total + d.allocated + (size_t(1024) << 20);  // reserve 1 GiB for KV/states
+                if (cap_b > used_b) {
+                    budget_b = std::min(size_t(3072) << 20, cap_b - used_b);
+                }
+            }
+        }
+        size_t reg_total = 0;
+        if (budget_b >= (size_t(64) << 20)) {
+            for (size_t si = 0; si < d.subparts.size() && budget_b >= (size_t(64) << 20) && d.w8a8_arenas.size() < 32; ++si) {
+                const auto & sp = d.subparts[si];
+                const fm_program * pf = nullptr;
+                for (const auto & pr : sp.programs) {
+                    if (pr.rows >= 128 && (pf == nullptr || pr.rows > pf->rows)) {
+                        pf = &pr;
+                    }
+                }
+                if (pf == nullptr) {
+                    continue;
+                }
+                const size_t n_layers = std::max<size_t>(1, sp.attn_layers.size() + sp.gdn_layers.size());
+                size_t       need_b   = ((n_layers * 56 + 63) / 64) * (size_t(64) << 20);
+                need_b                = std::min<size_t>(size_t(256) << 20, std::max<size_t>(size_t(64) << 20, need_b));
+                const size_t target_b = (std::min(need_b, budget_b) / (size_t(64) << 20)) * (size_t(64) << 20);
+                if (target_b < (size_t(64) << 20)) {
+                    continue;
+                }
+                hexagon_buffer slab;
+                slab.size = target_b;
+                if (fmh_alloc_once(d.index, target_b, &slab.fd, &slab.base) != 0) {
+                    break;
+                }
+                g_fmh.set_host_access(d.index, slab.base, 0);
+                g_fmh.set_delayed(d.index, slab.base, 1);
+                const unsigned           prog_word = 0xFFFEu | ((pf->id + 1u) << 16);
+                const unsigned long long cap_arg   = static_cast<unsigned long long>(target_b);
+                int                      entry     = -1;
+                unsigned long long       dsp_us    = 0;
+                double                   hst_us    = 0.0;
+                const int                rc        = g_fmh.launch_program(d.index, prog_word, 1, &slab.fd, &cap_arg, &entry, &dsp_us, &hst_us);
+                if (rc != 0 || entry != 0) {
+                    g_fmh.free(d.index, slab.base);
+                    break;
+                }
+                d.w8a8_arenas.push_back(slab);
+                d.allocated += target_b;
+                reg_total += target_b;
+                budget_b = budget_b > target_b ? (budget_b - target_b) : 0;
+            }
+            if (reg_total > 0) {
+                GGML_LOG_INFO("FlagOS Hexagon:%d: registered %zu dense W8A8 cache slab(s), %zu MiB (delayed per-program, host RAM %.1f GiB)\n",
+                              d.index, d.w8a8_arenas.size(), reg_total >> 20, host_ram_gb);
+            }
+        }
+    }
     GGML_LOG_INFO("FlagOS Hexagon:%d: %zu sub-part(s) x %zu program(s), device total %zu MiB\n", d.index,
                   d.subparts.size(), d.programs.size(), d.allocated >> 20);
     return true;
