@@ -154,6 +154,9 @@ struct fmh_api {
                         unsigned long long *, double *)                              = nullptr;
     int (*set_delayed)(int, void *, int)                                             = nullptr;
     int (*sync_range)(int, void *, size_t, size_t, int)                              = nullptr;
+    void (*set_skip_out_sync)(int, int)                                              = nullptr;
+    int (*batch_reset)(int, int, const int *, const unsigned int *, const unsigned char * const *,
+                       const unsigned int *)                                         = nullptr;
 };
 
 // libflagmega_rt.so (FlagMega's runtime C API, flagmega_rt.h): FlagMega's runtime policies and the reader of its
@@ -654,7 +657,11 @@ bool fmh_load() {
             g_fmh.set_delayed = reinterpret_cast<decltype(g_fmh.set_delayed)>(
                 dlsym(g_fmh.handle, "fmh_set_delayed")),
             g_fmh.sync_range = reinterpret_cast<decltype(g_fmh.sync_range)>(
-                dlsym(g_fmh.handle, "fmh_sync_range")), true);
+                dlsym(g_fmh.handle, "fmh_sync_range")),
+            g_fmh.set_skip_out_sync = reinterpret_cast<decltype(g_fmh.set_skip_out_sync)>(
+                dlsym(g_fmh.handle, "fmh_set_skip_out_sync")),
+            g_fmh.batch_reset = reinterpret_cast<decltype(g_fmh.batch_reset)>(
+                dlsym(g_fmh.handle, "fmh_batch_reset")), true);
 }
 
 // FLAGMEGA_RT_LIBRARY, else libflagmega_rt.so (or flagmega_rt.dll) beside the FlagMega host library, else the loader's search path.
@@ -968,10 +975,10 @@ enum flagos_core_status rt_buffer_alloc(void * p, void *, size_t size, void ** o
             delete b;
             return FLAGOS_CORE_STATUS_ALLOC_FAILED;
         }
-        // Single-session multi-part (>3.5 GiB total weights): switch each weight chunk to FASTRPC_MAP_FD_DELAYED
-        // immediately so allocating all chunks never overflows the 32-bit cDSP IOVA space. CPU writes still land in
-        // host-mapped b->base and are flushed to DSP per-chunk via fmh_sync_range during fm_warm.
-        if (o->delayed_rdata && g_fmh.set_delayed != nullptr) {
+        // Single-session multi-part (>3.5 GiB total weights): switch large weight chunks (>16 MiB) to
+        // FASTRPC_MAP_FD_DELAYED immediately so allocating all chunks never overflows the 32-bit cDSP IOVA space.
+        // Keep tiny weight chunks (<=16 MiB) permanently mapped to avoid redundant per-token HAP_mmap/munmap calls.
+        if (o->delayed_rdata && size > (size_t(16) << 20) && g_fmh.set_delayed != nullptr) {
             // Try fast delayed=2 first (skips syncing 19+ GiB of zeros); fall back to host=0 + delayed=1.
             if (g_fmh.set_delayed(o->index, b->base, 2) == 0) {
                 o->chunks[cidx].delayed = true;
@@ -2017,6 +2024,43 @@ bool load_program_sub(hexagon_device & d, int sub_idx, const hexagon_device::man
 
 // The states back to their initial bytes (an empty sequence) across all sub-parts.
 void fm_reset(hexagon_device & d) {
+    if (d.dsp && g_fmh.batch_reset != nullptr) {
+        std::vector<int>                   fds;
+        std::vector<unsigned int>          total_lens;
+        std::vector<const unsigned char *> init_ptrs;
+        std::vector<unsigned int>          init_lens;
+        for (auto & sp : d.subparts) {
+            if (sp.programs.empty()) {
+                continue;
+            }
+            const fm_program & decode = sp.programs.front();
+            for (const fm_arg & a : decode.args) {
+                if (a.kind != "state" || a.buf.base == nullptr || a.buf.fd < 0) {
+                    continue;
+                }
+                if (d.shared_dummy_kv.base != nullptr && a.buf.base == d.shared_dummy_kv.base) {
+                    continue;
+                }
+                if (!sp.placed_names[0].empty() && a.name == sp.placed_names[0]) {
+                    continue;
+                }
+                fds.push_back(a.buf.fd);
+                total_lens.push_back(static_cast<unsigned int>(a.nbytes));
+                if (a.init_off >= 0 && size_t(a.init_off) + a.nbytes <= sp.state_init.size()) {
+                    init_ptrs.push_back(reinterpret_cast<const unsigned char *>(sp.state_init.data() + a.init_off));
+                    init_lens.push_back(static_cast<unsigned int>(a.nbytes));
+                } else {
+                    init_ptrs.push_back(nullptr);
+                    init_lens.push_back(0u);
+                }
+            }
+        }
+        if (!fds.empty() && g_fmh.batch_reset(d.index, int(fds.size()), fds.data(), total_lens.data(),
+                                              init_ptrs.data(), init_lens.data()) == 0) {
+            d.length = 0;
+            return;
+        }
+    }
     for (auto & sp : d.subparts) {
         if (sp.programs.empty()) {
             continue;
@@ -2685,6 +2729,24 @@ std::vector<std::pair<const fm_program *, int64_t>> plan_chunks(const hexagon_de
             measured = measured && d.programs[i].cost_ms > 0;
         }
     }
+    if (measured && in.size() > 1) {
+        // Warmup runs on all-zero inputs where MoE routes every token to the same K experts, undercounting the fixed
+        // per-launch weight-load cost of all E experts on real prompts. Enforce non-increasing cost-per-row with chunk
+        // size so the planner never splits e.g. 1x PF1024 into 4x PF256 while preserving exact tail/padding tradeoffs.
+        std::vector<size_t> by_rows(in.size());
+        for (size_t i = 0; i < in.size(); ++i) by_rows[i] = i;
+        std::sort(by_rows.begin(), by_rows.end(), [&](size_t a, size_t b) { return in[a].rows < in[b].rows; });
+        for (size_t k = 1; k < by_rows.size(); ++k) {
+            const auto & sm  = in[by_rows[k - 1]];
+            auto &       big = in[by_rows[k]];
+            if (sm.rows > 0 && big.rows > sm.rows) {
+                const double cap = sm.cost * (double(big.rows) / double(sm.rows)) * 0.99;
+                if (big.cost > cap) {
+                    big.cost = cap;
+                }
+            }
+        }
+    }
     std::vector<fmr_chunk> out(size_t(n) + 8);
     const int k = g_fmr.plan_prefill(n, d.capacity - pos, in.data(), int(in.size()), d.programs.front().cost_ms,
                                      (measured ? FMR_PLAN_MEASURED : 0u) | FMR_PLAN_PADDING | FMR_PLAN_LOGITS,
@@ -2928,7 +2990,11 @@ enum flagos_core_status fm_warm(hexagon_device & d) {
                 std::memset(static_cast<char *>(ple.buf.base) + ple.buf_offset, 0, ple.nbytes);
             }
             for (int k = 0; k < 2 && warm_ok; ++k) {
-                const bool head = k == 0 && prog.args[prog.result].name == "logits";
+                const bool is_logits = prog.args[prog.result].name == "logits";
+                const bool head      = k == 0 && is_logits;
+                if (is_logits && !head && g_fmh.set_skip_out_sync != nullptr) {
+                    g_fmh.set_skip_out_sync(d.index, 1);
+                }
                 warm_ok = fm_launch_chain(d, pi, head ? 0u : 1u, &prog.cost_ms) == FLAGOS_CORE_STATUS_SUCCESS;
                 fm_reset(d);
             }
@@ -3207,6 +3273,9 @@ enum flagos_core_status fm_replay(hexagon_device & d, const hexagon_plan & plan)
                          (long long) d.length);
             std::fflush(g_cks_file);
         }
+        if (returns_logits && !head && d.dsp && g_fmh.set_skip_out_sync != nullptr) {
+            g_fmh.set_skip_out_sync(d.index, 1);
+        }
         const enum flagos_core_status st = fm_launch_chain(d, prog_idx, flags);
         if (st != FLAGOS_CORE_STATUS_SUCCESS) {
             return st;
@@ -3231,19 +3300,35 @@ enum flagos_core_status fm_replay(hexagon_device & d, const hexagon_plan & plan)
                 std::fflush(g_cks_file);
             }
         }
+        const bool direct_logits =
+            returns_logits && std::strcmp(plan.output->name, llama_name::RESULT_OUTPUT) == 0;
         if (out.name == "logits") {
             if (head) {  // the output rows' logits, at their output index
                 const size_t row_bytes = out.nbytes / size_t(lrows);
-                if (g_logits_row_bytes == 0) {
-                    g_logits_row_bytes = row_bytes;
-                    g_logits.assign(size_t(plan.output->ne[1]) * row_bytes, 0);
-                }
-                for (int64_t r = lrows == 1 ? take - 1 : 0; r < take; ++r) {
-                    const int64_t k = output_of[size_t(done + r)];
-                    if (k >= 0) {
-                        std::memcpy(g_logits.data() + k * row_bytes,
-                                    static_cast<const char *>(out.buf.base) + (lrows == 1 ? 0 : r) * row_bytes, row_bytes);
-                        ++g_logits_rows;
+                if (direct_logits) {
+                    const size_t cpy_bytes = std::min(row_bytes, size_t(plan.output->ne[0]) * sizeof(float));
+                    for (int64_t r = lrows == 1 ? take - 1 : 0; r < take; ++r) {
+                        const int64_t k = output_of[size_t(done + r)];
+                        if (k >= 0) {
+                            std::memcpy(static_cast<char *>(plan.output->data) + k * plan.output->nb[1],
+                                        static_cast<const char *>(out.buf.base) + (lrows == 1 ? 0 : r) * row_bytes,
+                                        cpy_bytes);
+                            ++g_logits_rows;
+                        }
+                    }
+                } else {
+                    if (g_logits_row_bytes == 0) {
+                        g_logits_row_bytes = row_bytes;
+                        g_logits.assign(size_t(plan.output->ne[1]) * row_bytes, 0);
+                    }
+                    for (int64_t r = lrows == 1 ? take - 1 : 0; r < take; ++r) {
+                        const int64_t k = output_of[size_t(done + r)];
+                        if (k >= 0) {
+                            std::memcpy(g_logits.data() + k * row_bytes,
+                                        static_cast<const char *>(out.buf.base) + (lrows == 1 ? 0 : r) * row_bytes,
+                                        row_bytes);
+                            ++g_logits_rows;
+                        }
                     }
                 }
             }
@@ -3270,7 +3355,7 @@ enum flagos_core_status fm_replay(hexagon_device & d, const hexagon_plan & plan)
                        (long long) plan.output->ne[1]);
         return FLAGOS_CORE_STATUS_FAILED;
     }
-    if (returns_logits && std::strcmp(plan.output->name, llama_name::RESULT_OUTPUT) == 0) {  // the head on this device too
+    if (returns_logits && std::strcmp(plan.output->name, llama_name::RESULT_OUTPUT) == 0 && !g_logits.empty()) {
         const size_t bytes = std::min(g_logits_row_bytes, size_t(plan.output->ne[0]) * sizeof(float));
         for (int64_t k = 0; k < plan.output->ne[1]; ++k) {
             std::memcpy(static_cast<char *>(plan.output->data) + k * plan.output->nb[1],
