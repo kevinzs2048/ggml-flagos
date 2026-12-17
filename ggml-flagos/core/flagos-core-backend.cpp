@@ -1,7 +1,9 @@
 #include "flagos-core-backend.h"
 
+#include "ggml-alloc.h"
 #include "ggml-impl.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <limits>
@@ -346,18 +348,198 @@ size_t core_buffer_type_alloc_size(ggml_backend_buffer_type_t buft, const ggml_t
     return ggml_nbytes(tensor);
 }
 
-bool core_buffer_type_is_host(ggml_backend_buffer_type_t) {
-    return false;
+size_t core_buffer_type_max_size(ggml_backend_buffer_type_t buft) {
+    auto * dev = static_cast<flagos_core_device_context *>(buft->context);
+    const size_t max = dev->ops.buffer_max_size != nullptr ? dev->ops.buffer_max_size(dev->provider_ctx) : 0;
+    return max != 0 ? max : SIZE_MAX;
+}
+
+// One allocation of an alloc_buffer_n call: its size and the tensors (indices) it holds.
+struct core_chunk_plan {
+    size_t           size = 0;
+    std::vector<int> tensors;
+    std::vector<size_t> offsets;
+    bool             packed = false;  // core-packed: tensors go in through ggml_tallocr, exactly as ggml's default
+};
+
+bool needs_alloc(const ggml_tensor * t) {
+    return t->data == nullptr && t->view_src == nullptr;
+}
+
+// ggml's own packing (ggml_backend_buft_alloc_buffer_n_plan): in list order, a new buffer whenever the next tensor
+// would pass max_size. `skip[i]` excludes tensors the provider placed.
+void core_pack(ggml_backend_buffer_type_t buft, ggml_tensor * const * tensors, int n, const std::vector<bool> & skip,
+               std::vector<core_chunk_plan> & out) {
+    const size_t align = ggml_backend_buft_get_alignment(buft), max = ggml_backend_buft_get_max_size(buft);
+    core_chunk_plan cur;
+    for (int i = 0; i < n; ++i) {
+        if (skip[i] || !needs_alloc(tensors[i])) {
+            continue;
+        }
+        const size_t sz = GGML_PAD(ggml_backend_buft_get_alloc_size(buft, tensors[i]), align);
+        if (cur.size > 0 && cur.size + sz > max) {
+            out.push_back(std::move(cur));
+            cur = core_chunk_plan();
+        }
+        cur.packed = true;
+        cur.tensors.push_back(i);
+        cur.offsets.push_back(cur.size);
+        cur.size += sz;
+    }
+    if (cur.size > 0) {
+        out.push_back(std::move(cur));
+    }
+}
+
+// The whole plan of an alloc_buffer_n call: the provider's chunks (checked: in bounds, aligned, no overlap) then
+// core-packed chunks for the rest. False on an invalid placement.
+bool core_plan_n(ggml_backend_buffer_type_t buft, ggml_tensor * const * tensors, int n,
+                 std::vector<core_chunk_plan> & plan, size_t & n_provider, bool for_allocation) {
+    auto *                  dev = static_cast<flagos_core_device_context *>(buft->context);
+    flagos_core_placement   pl;
+    pl.for_allocation = for_allocation;
+    enum flagos_core_status st  = dev->ops.place_tensors != nullptr ?
+                                      dev->ops.place_tensors(dev->provider_ctx, tensors, n, &pl) :
+                                      FLAGOS_CORE_STATUS_UNSUPPORTED;
+    std::vector<bool> skip(size_t(n), false);
+    n_provider = 0;
+    if (st == FLAGOS_CORE_STATUS_SUCCESS) {
+        if (pl.chunk_of.size() != size_t(n) || pl.offset_of.size() != size_t(n)) {
+            log_status(dev, "place_tensors (result size)", FLAGOS_CORE_STATUS_INVALID_ARGUMENT);
+            return false;
+        }
+        const size_t align = ggml_backend_buft_get_alignment(buft);
+        plan.resize(pl.chunk_sizes.size());
+        for (size_t k = 0; k < plan.size(); ++k) {
+            plan[k].size = pl.chunk_sizes[k];
+        }
+        for (int i = 0; i < n; ++i) {
+            const int k = pl.chunk_of[size_t(i)];
+            if (k < 0 || !needs_alloc(tensors[i])) {
+                continue;
+            }
+            const size_t off = pl.offset_of[size_t(i)], sz = ggml_backend_buft_get_alloc_size(buft, tensors[i]);
+            if (size_t(k) >= plan.size() || off % align != 0 || off + sz > plan[size_t(k)].size) {
+                GGML_LOG_ERROR("%s: placement of %s (chunk %d, offset %zu, %zu bytes) is invalid\n", prefix_of(dev),
+                               tensors[i]->name, k, off, sz);
+                return false;
+            }
+            plan[size_t(k)].tensors.push_back(i);
+            plan[size_t(k)].offsets.push_back(off);
+            skip[size_t(i)] = true;
+        }
+        for (const core_chunk_plan & cp : plan) {  // a custom layout must never alias two tensors
+            std::vector<std::pair<size_t, size_t>> spans;
+            for (size_t j = 0; j < cp.tensors.size(); ++j) {
+                spans.emplace_back(cp.offsets[j], cp.offsets[j] + ggml_backend_buft_get_alloc_size(buft, tensors[cp.tensors[j]]));
+            }
+            std::sort(spans.begin(), spans.end());
+            for (size_t j = 1; j < spans.size(); ++j) {
+                if (spans[j].first < spans[j - 1].second) {
+                    GGML_LOG_ERROR("%s: placement overlaps tensors\n", prefix_of(dev));
+                    return false;
+                }
+            }
+        }
+        n_provider = plan.size();
+    } else if (st != FLAGOS_CORE_STATUS_UNSUPPORTED) {
+        if (for_allocation) {  // a size query (get_alloc_size, a dry run) repeats it for every tensor: the provider logs
+            log_status(dev, "place_tensors", st);  // its reason once, at allocation
+        }
+        return false;
+    }
+    core_pack(buft, tensors, n, skip, plan);
+    return true;
+}
+
+ggml_backend_buffer_t core_buffer_type_alloc_n(ggml_backend_buffer_type_t buft, ggml_tensor ** tensors, int n) {
+    auto *                       dev = static_cast<flagos_core_device_context *>(buft->context);
+    std::vector<core_chunk_plan> plan;
+    size_t                       n_provider = 0;
+    if (!core_plan_n(buft, tensors, n, plan, n_provider, true)) {
+        return nullptr;
+    }
+    std::vector<ggml_backend_buffer_t> buffers;
+    auto fail = [&](const char * what, const ggml_tensor * t) -> ggml_backend_buffer_t {
+        GGML_LOG_ERROR("%s: alloc_buffer_n: %s%s%s\n", prefix_of(dev), what, t ? " " : "", t ? t->name : "");
+        for (ggml_backend_buffer_t b : buffers) {
+            ggml_backend_buffer_free(b);
+        }
+        return nullptr;
+    };
+    for (const core_chunk_plan & cp : plan) {
+        ggml_backend_buffer_t b = core_buffer_type_alloc(buft, cp.size);
+        if (b == nullptr) {
+            return fail("chunk allocation failed", nullptr);
+        }
+        buffers.push_back(b);
+        if (cp.packed) {
+            ggml_tallocr talloc = ggml_tallocr_new(b);
+            for (int i : cp.tensors) {
+                if (ggml_tallocr_alloc(&talloc, tensors[i]) != GGML_STATUS_SUCCESS) {
+                    return fail("tensor allocation failed", tensors[i]);
+                }
+            }
+            continue;
+        }
+        char * base = static_cast<char *>(ggml_backend_buffer_get_base(b));
+        for (size_t j = 0; j < cp.tensors.size(); ++j) {
+            if (ggml_backend_tensor_alloc(b, tensors[cp.tensors[j]], base + cp.offsets[j]) != GGML_STATUS_SUCCESS) {
+                return fail("tensor placement failed", tensors[cp.tensors[j]]);
+            }
+        }
+    }
+    for (int i = 0; i < n; ++i) {  // views (as ggml's default does)
+        ggml_tensor * t = tensors[i];
+        if (t->view_src != nullptr && t->buffer == nullptr && ggml_backend_view_init(t) != GGML_STATUS_SUCCESS) {
+            return fail("view init failed", t);
+        }
+    }
+    if (n_provider > 0 && dev->ops.tensors_placed != nullptr) {
+        std::vector<void *> chunks;
+        for (size_t k = 0; k < n_provider; ++k) {
+            chunks.push_back(static_cast<core_buffer_context *>(buffers[k]->context)->buf);
+        }
+        const enum flagos_core_status st =
+            dev->ops.tensors_placed(dev->provider_ctx, tensors, n, chunks.data(), int(chunks.size()));
+        if (st != FLAGOS_CORE_STATUS_SUCCESS) {
+            log_status(dev, "tensors_placed", st);
+            return fail("provider rejected the placement", nullptr);
+        }
+    }
+    if (buffers.empty()) {
+        return nullptr;
+    }
+    if (buffers.size() == 1) {
+        return buffers[0];
+    }
+    return ggml_backend_multi_buffer_alloc_buffer(buffers.data(), buffers.size());
+}
+
+size_t core_buffer_type_alloc_size_n(ggml_backend_buffer_type_t buft, ggml_tensor ** tensors, int n) {
+    std::vector<core_chunk_plan> plan;
+    size_t                       n_provider = 0, total = 0;
+    if (core_plan_n(buft, tensors, n, plan, n_provider, false)) {
+        for (const core_chunk_plan & cp : plan) {
+            total += cp.size;
+        }
+    }
+    return total;
+}
+
+bool core_buffer_type_is_host(ggml_backend_buffer_type_t buft) {
+    const auto * dctx = static_cast<const flagos_core_device_context *>(buft->context);
+    return dctx != nullptr && dctx->mem_caps.is_host;
 }
 
 const ggml_backend_buffer_type_i g_core_buffer_type_iface = {
     /* .get_name         = */ core_buffer_type_name,
     /* .alloc_buffer     = */ core_buffer_type_alloc,
-    /* .alloc_buffer_n   = */ nullptr,
+    /* .alloc_buffer_n   = */ core_buffer_type_alloc_n,
     /* .get_alignment    = */ core_buffer_type_alignment,
-    /* .get_max_size     = */ nullptr,
+    /* .get_max_size     = */ core_buffer_type_max_size,
     /* .get_alloc_size   = */ core_buffer_type_alloc_size,
-    /* .get_alloc_size_n = */ nullptr,
+    /* .get_alloc_size_n = */ core_buffer_type_alloc_size_n,
     /* .is_host          = */ core_buffer_type_is_host,
 };
 
@@ -676,8 +858,27 @@ ggml_backend_buffer_type_t core_device_buffer_type(ggml_backend_dev_t dev) {
 
 bool core_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     auto * dctx = core_device_from_dev(dev);
-    if (ggml_op_is_empty(op->op) || ggml_is_empty(op)) {
+    if (ggml_op_is_empty(op->op)) {
         return true;
+    }
+    if (ggml_is_empty(op)) {
+        // nothing to compute, but the scheduler still puts the node in a split of the device that claims it. A result
+        // already in a buffer: only that buffer's device (an empty write into a cache in another backend's buffer,
+        // llama.cpp's recurrent-state copies with 0 rows). No buffer yet (0 output rows in a prefill ubatch): the
+        // provider decides, as for the same op with rows. Claiming either everywhere put such nodes in a split of a
+        // device that reserved no compute buffer (-ngl 0), and ggml-alloc aborted.
+        const ggml_tensor * t = op->view_src != nullptr ? op->view_src : op;
+        const ggml_backend_buffer_t b = op->buffer != nullptr ? op->buffer : t->buffer;
+        if (b != nullptr) {
+            if (b->buft != &dctx->buffer_type) {
+                return false;
+            }
+            if (dctx->mem_caps.is_host) {
+                return dctx->ops.supports_op(dctx->provider_ctx, op);
+            }
+            return true;
+        }
+        return dctx->ops.supports_op(dctx->provider_ctx, op);
     }
     if (flagos_core_op_disabled(op->op, prefix_of(dctx))) {
         return false;

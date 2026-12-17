@@ -28,8 +28,11 @@ endif()
 if (GGML_FLAGOS_ILUVATAR)
     include(providers/iluvatar/provider.cmake)
 endif()
+if (GGML_FLAGOS_HEXAGON)
+    include(providers/hexagon/provider.cmake)
+endif()
 
-if (NOT GGML_FLAGOS_SPACEMIT AND NOT GGML_FLAGOS_ILUVATAR)
+if (NOT GGML_FLAGOS_SPACEMIT AND NOT GGML_FLAGOS_ILUVATAR AND NOT GGML_FLAGOS_HEXAGON)
     message(STATUS "FlagOS: building provider-neutral core with no device provider")
 endif()
 

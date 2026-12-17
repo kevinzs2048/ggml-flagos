@@ -25,6 +25,7 @@ option(GGML_BACKEND_DL   "Build ggml backends as dynamically loaded modules" ON)
 option(GGML_FLAGOS          "Build the FlagOS ggml backend" ON)
 option(GGML_FLAGOS_SPACEMIT "Build the FlagOS SpacemiT K3 provider" ON)
 option(GGML_FLAGOS_ILUVATAR "Build the FlagOS Iluvatar BI-V150 provider" OFF)
+option(GGML_FLAGOS_HEXAGON  "Build the FlagOS Qualcomm Hexagon provider" OFF)
 
 # Enable stock llama.cpp tools, tests, and server when included as a subdirectory
 option(LLAMA_BUILD_COMMON   "llama: build common utils library" ON)
@@ -114,7 +115,7 @@ if (GGML_FLAGOS)
 
     if (CMAKE_SYSTEM_NAME MATCHES "OpenBSD|FreeBSD")
         add_compile_definitions(_XOPEN_SOURCE=700)
-    elseif (NOT CMAKE_SYSTEM_NAME MATCHES "AIX")
+    elseif (NOT WIN32 AND NOT CMAKE_SYSTEM_NAME MATCHES "AIX")
         add_compile_definitions(_XOPEN_SOURCE=600)
     endif()
     if (CMAKE_SYSTEM_NAME MATCHES "Linux" OR CMAKE_SYSTEM_NAME MATCHES "Android")

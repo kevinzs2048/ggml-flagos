@@ -17,6 +17,12 @@
 #include <string>
 #include <vector>
 
+#if defined(_WIN32)
+#    include <malloc.h>
+static inline int setenv(const char * name, const char * val, int) { return _putenv_s(name, val); }
+static inline int unsetenv(const char * name) { return _putenv_s(name, ""); }
+#endif
+
 #if !defined(_WIN32)
 #    include <sys/mman.h>
 #    include <unistd.h>
@@ -115,7 +121,7 @@ enum flagos_core_status disc_buffer_alloc(void * p, void *, size_t size, void **
         return FLAGOS_CORE_STATUS_ALLOC_FAILED;
     }
 #else
-    void * addr = std::malloc(mapped);
+    void * addr = _aligned_malloc(mapped, page);
     if (addr == nullptr) {
         return FLAGOS_CORE_STATUS_ALLOC_FAILED;
     }
@@ -148,7 +154,7 @@ void disc_buffer_free(void * p, void * buf) {
         munmap(b->mapped_addr, b->mapped_size);
     }
 #else
-    std::free(b->mapped_addr);
+    _aligned_free(b->mapped_addr);
 #endif
     delete b;
 }
@@ -1130,7 +1136,12 @@ void test_graph_compute_sync_workspace_and_teardown() {
 
 void test_host_only_stats_and_loader_helpers() {
     // Host-only GGML_FLAGOS_STATS (n_tiles = 0, kernel_ns = nullptr) writes valid JSON without crashing.
+#if defined(_WIN32)
+    const char *      tmp  = std::getenv("TEMP");
+    const std::string path = std::string(tmp ? tmp : ".") + "\\flagos-check-core-stats.jsonl";
+#else
     const std::string path = "/tmp/flagos-check-core-stats.jsonl";
+#endif
     std::remove(path.c_str());
     {
         flagos_core_stats_file sf(path.c_str(), "FlagOS MockDiscrete");
@@ -1171,6 +1182,7 @@ void test_host_only_stats_and_loader_helpers() {
     const std::string sib_a = flagos_core_default_plugin_path("flagos-provider-spacemit");
     const std::string sib_b = flagos_core_default_plugin_path("flagos-provider-iluvatar");
     CHECK(sib_b_only == sib_b);
+#if !defined(_WIN32)
 #if defined(__APPLE__)
     const std::string want_suffix_a = "libflagos-provider-spacemit.dylib";
     const std::string want_suffix_b = "libflagos-provider-iluvatar.dylib";
@@ -1183,6 +1195,7 @@ void test_host_only_stats_and_loader_helpers() {
     CHECK(sib_b.size() >= want_suffix_b.size() &&
           sib_b.compare(sib_b.size() - want_suffix_b.size(), want_suffix_b.size(), want_suffix_b) == 0);
     CHECK(sib_a != sib_b);
+#endif
 
     // Missing library returns not_found; missing entry symbol in an existing binary returns no_entry.
     {
@@ -1211,6 +1224,167 @@ void test_host_only_stats_and_loader_helpers() {
     CHECK(missing != nullptr && std::strcmp(missing, "missing_fn") == 0);
 }
 
+
+//
+// Provider placement of one alloc_buffer_n call (place_tensors / tensors_placed / buffer_max_size), on the
+// unified mock device (alignment 64): the provider's chunks, the rest packed by core, every invalid result refused
+// with nothing leaked.
+//
+
+enum class place_mode { valid, misaligned, overlap, out_of_bounds, wrong_size, placed_fails, unsupported, error };
+
+struct place_test_state {
+    place_mode          mode = place_mode::valid;
+    int                 live = 0;  // provider buffers allocated and not freed
+    int                 placed_calls = 0;
+    std::vector<void *> placed_chunks;
+};
+
+place_test_state g_place;
+
+enum flagos_core_status place_buffer_alloc(void * p, void * dev, size_t size, void ** out) {
+    const enum flagos_core_status st = uni_buffer_alloc(p, dev, size, out);
+    g_place.live += st == FLAGOS_CORE_STATUS_SUCCESS ? 1 : 0;
+    return st;
+}
+
+void place_buffer_free(void * p, void * buf) {
+    g_place.live -= buf != nullptr ? 1 : 0;
+    uni_buffer_free(p, buf);
+}
+
+// a, c -> chunk 0 (256 B) at 128 and 0; b -> chunk 1 (128 B) at 0; d (and the view) -> core.
+enum flagos_core_status place_tensors_mock(void *, ggml_tensor * const * tensors, int n, flagos_core_placement * out) {
+    switch (g_place.mode) {
+        case place_mode::unsupported: return FLAGOS_CORE_STATUS_UNSUPPORTED;
+        case place_mode::error:       return FLAGOS_CORE_STATUS_INVALID_ARGUMENT;
+        default:                      break;
+    }
+    out->chunk_sizes = { 256, 128 };
+    out->chunk_of.assign(size_t(n), -1);
+    out->offset_of.assign(size_t(n), 0);
+    for (int i = 0; i < n; ++i) {
+        const std::string name = tensors[i]->name;
+        if (name == "a") {
+            out->chunk_of[i]  = 0;
+            out->offset_of[i] = g_place.mode == place_mode::misaligned    ? 96 :
+                                g_place.mode == place_mode::out_of_bounds ? 256 : 128;
+        } else if (name == "b") {
+            out->chunk_of[i] = 1;
+        } else if (name == "c") {
+            out->chunk_of[i]  = 0;
+            out->offset_of[i] = g_place.mode == place_mode::overlap ? 128 : 0;
+        }
+    }
+    if (g_place.mode == place_mode::wrong_size) {
+        out->chunk_of.pop_back();
+    }
+    return FLAGOS_CORE_STATUS_SUCCESS;
+}
+
+enum flagos_core_status tensors_placed_mock(void *, ggml_tensor * const *, int, void * const * chunks, int n_chunks) {
+    ++g_place.placed_calls;
+    g_place.placed_chunks.assign(chunks, chunks + n_chunks);
+    return g_place.mode == place_mode::placed_fails ? FLAGOS_CORE_STATUS_INVALID_ARGUMENT : FLAGOS_CORE_STATUS_SUCCESS;
+}
+
+size_t g_place_max_size = 0;
+
+size_t buffer_max_size_mock(void *) {
+    return g_place_max_size;
+}
+
+void test_provider_placement() {
+    ggml_backend_dev_t         uni  = ggml_backend_reg_dev_get(ggml_backend_flagos_reg(), 1);
+    ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(uni);
+    CHECK(ggml_backend_buft_get_alignment(buft) == 64);
+    flagos_core_runtime_ops & ops   = g_unified.core_dev.ops;
+    const flagos_core_runtime_ops saved = ops;
+    ops.buffer_alloc   = place_buffer_alloc;
+    ops.buffer_free    = place_buffer_free;
+    ops.place_tensors  = place_tensors_mock;
+    ops.tensors_placed = tensors_placed_mock;
+    ops.buffer_max_size = buffer_max_size_mock;
+    CHECK(ggml_backend_buft_get_max_size(buft) == SIZE_MAX);  // 0 from the provider = no limit
+
+    ggml_init_params p   = { ggml_tensor_overhead() * 8, nullptr, true };
+    ggml_context *   ctx = nullptr;
+    ggml_tensor *    t[4];
+    ggml_tensor *    view = nullptr;
+    auto make = [&]() {
+        ctx = ggml_init(p);
+        CHECK(ctx != nullptr);
+        const char * names[4] = { "a", "b", "c", "d" };
+        for (int i = 0; i < 4; ++i) {
+            t[i] = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 16);  // 64 bytes
+            ggml_set_name(t[i], names[i]);
+        }
+        view = ggml_view_1d(ctx, t[0], 8, 16);
+    };
+
+    // Valid placement: sizes, addresses, the view, the tensors_placed call, and the core-packed rest.
+    g_place = place_test_state();
+    make();
+    CHECK(ggml_backend_alloc_ctx_tensors_from_buft_size(ctx, buft) == 256 + 128 + 64);
+    CHECK(g_place.live == 0);  // sizing allocates nothing
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+    CHECK(buf != nullptr);
+    CHECK(ggml_backend_buffer_get_size(buf) == 256 + 128 + 64);
+    CHECK(g_place.live == 3);
+    CHECK(g_place.placed_calls == 1 && g_place.placed_chunks.size() == 2);
+    char * c0 = static_cast<char *>(uni_buffer_base(nullptr, g_place.placed_chunks[0]));
+    char * c1 = static_cast<char *>(uni_buffer_base(nullptr, g_place.placed_chunks[1]));
+    CHECK(t[0]->data == c0 + 128 && t[2]->data == c0 && t[1]->data == c1);
+    CHECK(t[3]->data != nullptr && (static_cast<char *>(t[3]->data) < c0 || static_cast<char *>(t[3]->data) >= c0 + 256) &&
+          (static_cast<char *>(t[3]->data) < c1 || static_cast<char *>(t[3]->data) >= c1 + 128));
+    CHECK(view->data == c0 + 128 + 16 && view->buffer != nullptr);
+    const float x[16] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+    float       y[16] = {};
+    ggml_backend_tensor_set(t[0], x, 0, sizeof(x));
+    ggml_backend_tensor_get(view, y, 0, 8 * sizeof(float));
+    CHECK(y[0] == 5 && y[7] == 12);
+    ggml_backend_buffer_free(buf);
+    CHECK(g_place.live == 0);
+    ggml_free(ctx);
+
+    // Every invalid result is refused: no buffer, nothing leaked, tensors left unallocated.
+    const place_mode bad[] = { place_mode::misaligned, place_mode::overlap, place_mode::out_of_bounds,
+                               place_mode::wrong_size, place_mode::placed_fails, place_mode::error };
+    for (place_mode m : bad) {
+        g_place      = place_test_state();
+        g_place.mode = m;
+        make();
+        if (m != place_mode::placed_fails) {
+            CHECK(ggml_backend_alloc_ctx_tensors_from_buft_size(ctx, buft) == 0);
+        }
+        CHECK(ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft) == nullptr);
+        CHECK(g_place.live == 0);
+        CHECK(g_place.placed_calls == (m == place_mode::placed_fails ? 1 : 0));
+        ggml_free(ctx);
+    }
+
+    // UNSUPPORTED: core packs everything, as ggml would, and splits at the provider's buffer_max_size.
+    g_place      = place_test_state();
+    g_place.mode = place_mode::unsupported;
+    make();
+    buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+    CHECK(buf != nullptr && g_place.live == 1 && g_place.placed_calls == 0);
+    CHECK(static_cast<char *>(t[1]->data) == static_cast<char *>(t[0]->data) + 64);
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    g_place_max_size = 128;
+    CHECK(ggml_backend_buft_get_max_size(buft) == 128);
+    make();
+    buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+    CHECK(buf != nullptr && g_place.live == 2 && ggml_backend_buffer_get_size(buf) == 256);
+    ggml_backend_buffer_free(buf);
+    CHECK(g_place.live == 0);
+    ggml_free(ctx);
+    g_place_max_size = 0;
+
+    ops = saved;
+}
+
 }  // namespace
 
 int main() {
@@ -1222,6 +1396,7 @@ int main() {
     test_prot_none_transfers_views_and_d2d();
     test_graph_compute_sync_workspace_and_teardown();
     test_host_only_stats_and_loader_helpers();
+    test_provider_placement();
 
     std::printf("FlagOS shared core checks passed\n");
     return 0;
