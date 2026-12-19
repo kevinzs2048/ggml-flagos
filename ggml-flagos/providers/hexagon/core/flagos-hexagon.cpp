@@ -891,6 +891,60 @@ struct host_window {
     }
 };
 
+// The host's view of one tensor in a device-owned state buffer. host_window moves the whole buffer to the host and back
+// (a state buffer holds every layer of its part), so saving a context checkpoint tensor by tensor copied each buffer
+// many times. Once the part is warm its states are device-only between launches: with fmh_sync_range only the range moves: to the host for a read, to the device for a write, both ways
+// for a write that leaves some of it (partial). Any other buffer, or before the warmup: the whole buffer (host_window).
+bool warm_state_buffer(const hexagon_device & d, const void * base) {
+    if (!d.warmed) {
+        return false;
+    }
+    for (const auto & sp : d.subparts) {
+        for (const auto & kv : sp.states) {
+            if (kv.second.base == base) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+struct host_range {
+    enum access { read, write, partial };
+    int                   dev  = -1;
+    void *                base = nullptr;
+    size_t                off  = 0, size = 0;
+    bool                  back = false;
+    const hexagon_buffer * whole = nullptr;
+    host_range(const hexagon_buffer * b, int owner, const void * at, size_t n, access a) {
+        if (b == nullptr || !b->shared || b->fd < 0) {
+            return;
+        }
+        dev  = b->session >= 0 ? b->session : owner;
+        base = b->base;
+        if (g_fmh.sync_range == nullptr || !warm_state_buffer(g_devices[owner], base)) {
+            whole = b;
+            g_fmh.set_host_access(dev, base, 1);
+            return;
+        }
+        off  = size_t(static_cast<const char *>(at) - static_cast<const char *>(b->base));
+        size = n;
+        back = a != read;
+        if (a != write) {
+            g_fmh.sync_range(dev, base, off, size, 1);
+        }
+    }
+    ~host_range() {
+        if (whole != nullptr) {
+            g_fmh.set_host_access(dev, base, 0);
+        } else if (back) {
+            g_fmh.sync_range(dev, base, off, size, 0);
+        }
+    }
+    host_range(const host_range &) = delete;
+    host_range & operator=(const host_range &) = delete;
+};
+
 // The layer ranges the parts hold and the --tensor-split that gives llama.cpp the same ranges. llama.cpp puts layer
 // il on the first device whose cumulative split share exceeds il / (n_layer_all + 1), n_layer_all counting layers
 // FlagMega does not run (Qwen3.5's MTP layer, when the GGUF keeps it: Q8_0 33, Q4_K_M 32 here); with the shares in layer units summing to n_layer_all + 1, device k
@@ -1106,14 +1160,18 @@ enum flagos_core_status rt_buffer_clear(void * p, void * buf, uint8_t value, siz
 
 // Plain layout: GGUF bytes stay as they are (FlagMega reads them unrepacked).
 enum flagos_core_status rt_mem_write(void * p, void * buf, size_t off, const void * src, size_t sz) {
-    host_window w(static_cast<hexagon_buffer *>(buf), dev_of(p)->index);
-    std::memcpy(static_cast<char *>(static_cast<hexagon_buffer *>(buf)->base) + off, src, sz);
+    auto *           b = static_cast<hexagon_buffer *>(buf);
+    char *           dst = static_cast<char *>(b->base) + off;
+    const host_range w(b, dev_of(p)->index, dst, sz, host_range::write);
+    std::memcpy(dst, src, sz);
     return FLAGOS_CORE_STATUS_SUCCESS;
 }
 
 enum flagos_core_status rt_mem_read(void * p, void * buf, size_t off, void * dst, size_t sz) {
-    host_window w(static_cast<hexagon_buffer *>(buf), dev_of(p)->index);
-    std::memcpy(dst, static_cast<const char *>(static_cast<hexagon_buffer *>(buf)->base) + off, sz);
+    const auto *     b = static_cast<const hexagon_buffer *>(buf);
+    const char *     src = static_cast<const char *>(b->base) + off;
+    const host_range w(b, dev_of(p)->index, src, sz, host_range::read);
+    std::memcpy(dst, src, sz);
     return FLAGOS_CORE_STATUS_SUCCESS;
 }
 
@@ -1238,8 +1296,8 @@ bool state_xfer(hexagon_device & d, const ggml_tensor * t, size_t soff, size_t s
     if (idx < 0 || b == nullptr || b->base == nullptr) {
         return false;
     }
-    host_window w(b, d.index);
     float * slice = static_cast<float *>(b->base) + size_t(idx) * size_t(ggml_nelements(t));
+    host_range w(b, d.index, slice, ggml_nbytes(t), !to_state ? host_range::read : sz == ggml_nbytes(t) ? host_range::write : host_range::partial);
     auto *  h     = reinterpret_cast<float *>(host);
     for (size_t e = soff / 4; e < (soff + sz) / 4; ++e) {
         const size_t c = e / hist, k = e % hist, f = ((c >> 3) * hist + k) * 8 + (c & 7);
@@ -1281,7 +1339,7 @@ enum flagos_core_status rt_tensor_set(void * p, ggml_tensor * storage, const voi
             return state_xfer(*dev_of(p), storage, soff, sz, const_cast<char *>(static_cast<const char *>(data)), true) ? FLAGOS_CORE_STATUS_SUCCESS : FLAGOS_CORE_STATUS_FAILED;
         }
         const auto & sp = dev_of(p)->subparts[size_t(sub)];
-        host_window w(state_buffer(sp, sp.placed_names[k].c_str()), dev_of(p)->index);
+        host_range w(state_buffer(sp, sp.placed_names[k].c_str()), dev_of(p)->index, static_cast<char *>(storage->data) + soff, sz, host_range::write);
         std::memcpy(static_cast<char *>(storage->data) + soff, data, sz);
         return FLAGOS_CORE_STATUS_SUCCESS;
     }
@@ -1324,7 +1382,7 @@ enum flagos_core_status rt_tensor_get(void * p, const ggml_tensor * storage, voi
             return state_xfer(*dev_of(p), storage, soff, sz, static_cast<char *>(data), false) ? FLAGOS_CORE_STATUS_SUCCESS : FLAGOS_CORE_STATUS_FAILED;
         }
         const auto & sp = dev_of(p)->subparts[size_t(sub)];
-        host_window w(state_buffer(sp, sp.placed_names[k].c_str()), dev_of(p)->index);
+        host_range w(state_buffer(sp, sp.placed_names[k].c_str()), dev_of(p)->index, static_cast<const char *>(storage->data) + soff, sz, host_range::read);
         std::memcpy(data, static_cast<const char *>(storage->data) + soff, sz);
         return FLAGOS_CORE_STATUS_SUCCESS;
     }
