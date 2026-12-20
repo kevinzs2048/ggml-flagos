@@ -2880,6 +2880,15 @@ FILE * g_cks_file = nullptr;  // FLAGOS_HEXAGON_CHECKSUM_FILE (default /tmp/flag
 // is probed, and a launch over the still-empty rdata would lay out zeros. A part reading another part's LM head panels
 // (embedding_reader) warms that part first: its first launch is what lays the shared matrix out.
 enum flagos_core_status fm_launch_chain(hexagon_device & d, size_t prog_idx, unsigned flags, double * ms = nullptr) {
+    // The head of a last_logits program reads one row of the chunk: the last valid one, not the padding behind it.
+    const fm_program & last  = d.subparts.back().programs[prog_idx];
+    const unsigned     valid = flags >> 4;
+    for (const fm_arg & a : last.args) {
+        if (a.name == "last_row") {
+            const int32_t row = int32_t(valid ? int(valid) : last.rows) - 1;
+            std::memcpy(a.buf.base, &row, sizeof(row));
+        }
+    }
     if (d.subparts.size() == 1) {
         return fm_launch(d, d.subparts[0].programs[prog_idx], flags, ms);
     }
